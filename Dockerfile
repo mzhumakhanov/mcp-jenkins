@@ -7,6 +7,8 @@ WORKDIR /app
 COPY pyproject.toml .
 COPY src/ src/
 COPY README.md .
+# Built into the package's dist-info, so the image carries the MIT notice.
+COPY LICENSE .
 RUN pip install --no-cache-dir .
 
 FROM python:3.12-slim

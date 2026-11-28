@@ -4,7 +4,11 @@ An open-source [MCP](https://modelcontextprotocol.io/) server that exposes Jenki
 
 ## Installation
 
-Install from source. Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+Install from source with uv, or build a Docker image. Both start from a clone.
+
+### From source (uv)
+
+Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone <repo-url> mcp-jenkins-client
@@ -22,6 +26,18 @@ uv run pytest
 
 Without uv: `python -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
 
+### Docker
+
+Requires Docker. Python and uv are not needed.
+
+```bash
+git clone <repo-url> mcp-jenkins-client
+cd mcp-jenkins-client
+docker build -t mcp-jenkins-client .
+```
+
+The image is not published anywhere, so build it yourself. After `git pull`, rebuild it to update.
+
 ## Configuration
 
 Set the following environment variables:
@@ -35,7 +51,7 @@ Set the following environment variables:
 
 ### Claude Desktop / Claude Code
 
-Add to your MCP client configuration, with the path to your checkout:
+Add to your MCP client configuration. For a uv install, use the path to your checkout:
 
 ```json
 {
@@ -53,15 +69,31 @@ Add to your MCP client configuration, with the path to your checkout:
 }
 ```
 
-### Docker
+For the Docker image, the client starts a container for each session:
 
-```bash
-docker build -t mcp-jenkins-client .
-docker run -i --rm -e JENKINS_URL=https://jenkins.example.com \
-           -e JENKINS_USERNAME=your-username \
-           -e JENKINS_API_TOKEN=your-api-token \
-           mcp-jenkins-client
+```json
+{
+  "mcpServers": {
+    "jenkins": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-e", "JENKINS_URL", "-e", "JENKINS_USERNAME", "-e", "JENKINS_API_TOKEN",
+        "mcp-jenkins-client"
+      ],
+      "env": {
+        "JENKINS_URL": "https://jenkins.example.com",
+        "JENKINS_USERNAME": "your-username",
+        "JENKINS_API_TOKEN": "your-api-token"
+      }
+    }
+  }
+}
 ```
+
+- `-i` is required: the server talks to the client over stdin and stdout.
+- `-e NAME` without a value passes the variable from `env` into the container, so the token stays out of the command line. Add `"-e", "JENKINS_TIMEOUT"` to pass the optional timeout.
+- Inside the container, `localhost` is the container itself. For a Jenkins on your own machine, use `http://host.docker.internal:8080` (on Linux, also add `"--add-host=host.docker.internal:host-gateway"` to `args`).
 
 ## Available Tools (54)
 

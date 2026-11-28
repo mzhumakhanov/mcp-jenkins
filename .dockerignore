@@ -1,0 +1,8 @@
+# Allow-list: send the builder only what the Dockerfile copies.
+# Keeps .venv, .git and .mcp.json (credentials) out of the build context.
+*
+!pyproject.toml
+!README.md
+!LICENSE
+!src/
+**/__pycache__
