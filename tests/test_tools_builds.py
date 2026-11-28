@@ -431,6 +431,7 @@ def test_search_byte_offset_is_a_jenkins_log_position(mock_client):
     result = json.loads(search_build_console(
         job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))
     assert result["matches"][0]["byte_offset"] == LF_LOG.index(b"ERROR")
+    assert result["matches"][0]["offset_slack"] == 0
     assert result["offsets_exact"] is True
 
 
@@ -456,6 +457,29 @@ def test_search_offset_errs_early_when_line_endings_mix(mock_client):
     assert result["offsets_exact"] is False
 
 
+# A Windows agent's CRLF lines followed by a Linux controller's [Pipeline] LF lines:
+# the error is bounded by the rarer style's line count, not "a few bytes".
+WINDOWS_THEN_PIPELINE_LOG = (
+    b"".join(b"win step %02d\r\n" % i for i in range(20))
+    + b"".join(b"[Pipeline] x %02d\n" % i for i in range(10))
+    + b"ERROR: link failed\n"
+    + b"".join(b"[Pipeline] y %02d\n" % i for i in range(10))
+)
+
+
+def test_search_reports_how_early_a_mixed_log_offset_can_be(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(WINDOWS_THEN_PIPELINE_LOG)
+    hit = json.loads(search_build_console(
+        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))["matches"][0]
+    early_by = WINDOWS_THEN_PIPELINE_LOG.index(b"ERROR") - hit["byte_offset"]
+    assert 0 < early_by <= hit["offset_slack"]
+    window = json.loads(get_build_console_output(
+        job_name="my-job", build_number=1, offset=hit["byte_offset"],
+        limit=hit["offset_slack"] + len(hit["line"]) + 2))
+    assert hit["line"] in window["output"]
+
+
 def test_console_pages_join_back_into_the_whole_log(mock_client):
     mock_client._get_job_folder.return_value = ("", "my-job")
     mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
@@ -473,6 +497,77 @@ def test_console_pages_never_skip_text_when_line_endings_mix(mock_client):
         assert 0 <= start <= covered, f"text skipped before {page!r}"
         covered = max(covered, start + len(page))
     assert covered == len(full)
+
+
+def test_console_pages_never_split_a_multibyte_character(mock_client):
+    """A cut inside a UTF-8 sequence showed U+FFFD on both pages and the character on neither."""
+    raw = "build → готово ✓\n".encode() * 3
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
+    pages = _read_all_pages(raw, limit=4)
+    text = "".join(p.decode() for p in pages)
+    assert "\ufffd" not in text
+    assert text == jenkins_sends(raw).decode()
+
+
+def _true_raw_length(raw: bytes, offset: int, page: bytes) -> int:
+    """Smallest raw span starting at offset that Jenkins would send as `page` (or longer)."""
+    for n in range(len(page) + 1):
+        if len(jenkins_sends(raw[offset:offset + n])) >= len(page):
+            return n
+    return len(page)
+
+
+def test_console_next_offset_never_passes_the_page_in_raw_positions(mock_client):
+    """Stronger than text matching: compare raw positions directly."""
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(MIXED_LOG)
+    offset = 0
+    while True:
+        page = json.loads(get_build_console_output(
+            job_name="my-job", build_number=1, offset=offset, limit=5))
+        consumed = _true_raw_length(MIXED_LOG, offset, page["output"].encode())
+        assert offset < page["next_offset"] <= offset + consumed
+        if not page["has_more"]:
+            break
+        offset = page["next_offset"]
+
+
+def test_console_offset_at_the_end_is_empty(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
+    page = json.loads(get_build_console_output(
+        job_name="my-job", build_number=1, offset=len(LF_LOG)))
+    assert (page["output"], page["next_offset"], page["has_more"]) == ("", len(LF_LOG), False)
+
+
+def test_console_limit_one_keeps_a_crlf_pair_together_and_advances(mock_client):
+    raw = b"a\nb\n"
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
+    page = json.loads(get_build_console_output(job_name="my-job", build_number=1, offset=1, limit=1))
+    assert page["output"] == "\r\n"
+    assert page["next_offset"] == 2
+
+
+def test_console_start_between_raw_cr_and_lf(mock_client):
+    raw = b"ab\r\ncd\n"
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
+    page = json.loads(get_build_console_output(job_name="my-job", build_number=1, offset=3))
+    assert page["next_offset"] == len(raw)
+    assert page["has_more"] is False
+
+
+def test_search_offset_exact_after_an_overlong_line_is_split(mock_client, monkeypatch):
+    import mcp_jenkins_client.pagination as pagination
+    monkeypatch.setattr(pagination, "MAX_LINE_BYTES", 8)
+    raw = b"short\n" + b"x" * 40 + b"\nERROR: after long line\n"
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
+    hit = json.loads(search_build_console(
+        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))["matches"][0]
+    assert hit["byte_offset"] == raw.index(b"ERROR")
 
 
 def test_console_offset_past_the_end_returns_nothing(mock_client):

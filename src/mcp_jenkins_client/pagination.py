@@ -75,10 +75,23 @@ def to_log_position(sent_offset: int, crlf_before: int, sent_total: int, raw_tot
     number of CRLFs, all were added (Linux agents) and the result is exact; if 0,
     none were (Windows agents). When a log mixes both, an original CRLF and an
     added one look the same: assume as many added CRs as possible came first, so
-    the result is at or a few bytes before the true position, never past it.
+    the result is at or before the true position, never past it — by at most
+    ``log_position_slack()`` bytes.
     """
     added = max(0, sent_total - raw_total)
     return sent_offset - min(crlf_before, added)
+
+
+def log_position_slack(crlf_before: int, sent_total: int, raw_total: int, crlf_total: int) -> int:
+    """How many bytes before the true position ``to_log_position()`` may land.
+
+    Bounded by the number of lines in the rarer line-ending style, so it is 0 for a
+    log with one style and can reach thousands of bytes when, say, a Windows
+    agent's CRLF output is followed by a Linux controller's ``[Pipeline]`` lines.
+    """
+    added = max(0, sent_total - raw_total)
+    original = max(0, crlf_total - added)
+    return min(crlf_before, added) - max(0, crlf_before - original)
 
 
 def log_positions_exact(sent_total: int, raw_total: int, crlf_total: int) -> bool:
@@ -95,8 +108,10 @@ def iter_console_lines(
     ``crlf_before`` counts CRLF line ends before it. Pass both to
     ``to_log_position()`` together with the totals this fills into ``stats`` once
     the stream ends (``sent_total``, ``raw_total``, ``crlf_total``) to get a
-    position ``get_build_console_output`` can read from. Splits on raw bytes and
-    never holds the whole log in memory.
+    position ``get_build_console_output`` can read from. ``stats`` is filled only
+    when the generator is exhausted, so a caller that stops early has no totals
+    and cannot convert positions. Splits on raw bytes and never holds the whole
+    log in memory.
 
     A run longer than ``MAX_LINE_BYTES`` without a newline is emitted as several
     pieces rather than buffered whole — conan/pip progress output advances with

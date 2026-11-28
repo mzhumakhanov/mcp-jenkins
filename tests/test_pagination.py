@@ -2,8 +2,13 @@
 # SPDX-License-Identifier: MIT
 
 import json
+
+import pytest
 from unittest.mock import MagicMock
 from mcp_jenkins_client.pagination import (
+    log_position_slack,
+    log_positions_exact,
+    to_log_position,
     paginated_request,
     build_job_url_path,
     job_url,
@@ -203,3 +208,27 @@ def test_paginated_request_with_path(mock_client):
     req = call_args[0][0]
     assert "job/my-job/api/json" in req.url
     assert "builds[number,result]{5,25}" in req.params["tree"]
+
+
+
+# Raw-position conversion, hand-checked. Totals: sent bytes, raw bytes, CRLFs sent.
+# "a\nbb\nc\n" (LF only)      -> sent "a\r\nbb\r\nc\r\n": sent 12, raw 9, crlf 3, added 3
+# "a\r\nbb\r\nc\r\n" (CRLF)  -> sent unchanged:          sent 12, raw 12, crlf 3, added 0
+# "a\r\nbb\nc\n" (mixed)     -> sent "a\r\nbb\r\nc\r\n": sent 12, raw 10, crlf 3, added 2
+@pytest.mark.parametrize("sent_offset, crlf_before, totals, want_pos, want_slack", [
+    (7, 2, (12, 9, 3), 5, 0),    # LF only: "c" sits at raw 5, exact
+    (7, 2, (12, 12, 3), 7, 0),   # CRLF only: identity
+    (7, 2, (12, 10, 3), 5, 1),   # mixed: "c" is at raw 6; estimate 5, at most 1 early
+    (0, 0, (12, 10, 3), 0, 0),   # start of the log is always exact
+])
+def test_log_position_conversion(sent_offset, crlf_before, totals, want_pos, want_slack):
+    sent, raw, crlf = totals
+    assert to_log_position(sent_offset, crlf_before, sent, raw) == want_pos
+    assert log_position_slack(crlf_before, sent, raw, crlf) == want_slack
+
+
+@pytest.mark.parametrize("totals, exact", [
+    ((12, 9, 3), True), ((12, 12, 3), True), ((12, 10, 3), False), ((0, 0, 0), True),
+])
+def test_log_positions_exact(totals, exact):
+    assert log_positions_exact(*totals) is exact

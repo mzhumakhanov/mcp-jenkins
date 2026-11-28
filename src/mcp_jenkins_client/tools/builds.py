@@ -15,6 +15,7 @@ from mcp_jenkins_client.pagination import (
     fetch_console_chunk,
     iter_console_lines,
     job_url,
+    log_position_slack,
     log_positions_exact,
     to_log_position,
 )
@@ -253,6 +254,20 @@ def get_build_info(job_name: str, build_number: int) -> str:
     return json.dumps(client.get_build_info(job_name, build_number))
 
 
+def _utf8_boundary(data: bytes, end: int) -> int:
+    """Move ``end`` back so it does not split a UTF-8 character (forward if that empties it)."""
+    if end >= len(data):
+        return len(data)
+    start = end
+    while start > 0 and end - start < 3 and (data[start] & 0xC0) == 0x80:
+        start -= 1  # back over continuation bytes to the lead byte
+    lead = data[start]
+    length = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2 if lead >= 0xC0 else 1
+    if start + length <= end:
+        return end  # the character before end is complete
+    return start if start > 0 else min(len(data), start + length)
+
+
 @tool()
 def get_build_console_output(job_name: str, build_number: int, offset: int = 0, limit: int = 10000) -> str:
     """Read a byte range of a build's console log.
@@ -262,6 +277,9 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
     stage failed, get_failed_stage_log is narrower still.
 
     limit is capped at 100000 bytes; paginate with next_offset from the response.
+    offset and next_offset are positions in Jenkins' raw log, so the text returned
+    can be longer than next_offset - offset (Jenkins sends LF line ends as CRLF).
+    A page never ends inside a CRLF pair or a multi-byte character.
     """
     offset = max(0, int(offset))
     requested = max(1, int(limit))
@@ -270,6 +288,7 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
     data, total_size, _ = fetch_console_chunk(job_name, build_number, offset)
     if offset > total_size:
         # Jenkins restarts from byte 0 when start is past the end; don't hand back the log head.
+        # (Known only after the response arrives, so the whole log was downloaded for this.)
         return json.dumps({
             "output": "",
             "offset": offset,
@@ -278,11 +297,14 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
             "has_more": False,
             "note": "offset is past the end of the log",
         })
-    window = data[:limit]
-    if len(window) < len(data) and window.endswith(b"\r") and data[len(window)] == ord("\n"):
+    end = _utf8_boundary(data, min(limit, len(data)))
+    if 0 < end < len(data) and data[end - 1] == ord("\r") and data[end] == ord("\n"):
         # Keep a CRLF pair on one page; the CR may be one Jenkins added.
-        window = window[:-1] if len(window) > 1 else data[:2]
+        end = end - 1 if end > 1 else end + 1
+    window = data[:end]
     # offset/next_offset are raw log positions; the text Jenkins sends is longer.
+    # This needs len(data) of the WHOLE tail (fetch_console_chunk reads to the end):
+    # a future "fetch only limit bytes" change must also change this conversion.
     next_offset = offset + to_log_position(
         len(window), window.count(b"\r\n"), len(data), total_size - offset)
 
@@ -315,9 +337,10 @@ def search_build_console(
     Streams the log server-side, so this works on multi-hundred-MB logs that are
     impractical to page through with get_build_console_output. Each match reports
     its line number and byte offset — feed that offset back to
-    get_build_console_output to read around it. Offsets are exact when
-    offsets_exact is true; when false (the log mixes Windows and Linux line
-    endings) an offset may sit a few bytes before its line, never after it.
+    get_build_console_output to read around it. An offset is never after its
+    line; it may sit up to offset_slack bytes before it (0 unless the log mixes
+    Windows and Linux line endings, when it can reach thousands of bytes), so
+    read with limit >= offset_slack + the length you need.
 
     Scans the whole log once even after max_matches is reached, so total_matches
     is an exact count; on a very large log expect one full read. Prefer
@@ -376,10 +399,11 @@ def search_build_console(
         before.append(clipped)
 
     # Raw log positions need the totals, known only once the whole log is read.
+    totals = (stats["sent_total"], stats["raw_total"])
     for entry in matches:
         sent_offset, crlf_before = entry["byte_offset"]
-        entry["byte_offset"] = to_log_position(
-            sent_offset, crlf_before, stats["sent_total"], stats["raw_total"])
+        entry["byte_offset"] = to_log_position(sent_offset, crlf_before, *totals)
+        entry["offset_slack"] = log_position_slack(crlf_before, *totals, stats["crlf_total"])
 
     return json.dumps({
         "matches": matches,

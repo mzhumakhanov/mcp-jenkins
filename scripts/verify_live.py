@@ -155,7 +155,7 @@ def main():
         assert matches, "no matches to round-trip (try a different --pattern)"
         m = matches[0]
         exact = found.get("offsets_exact", True)
-        slack = 0 if exact else 256  # mixed line endings: may land a few bytes early, never late
+        slack = m.get("offset_slack", 0)  # how early the offset may land; never late
         chunk = json.loads(builds.get_build_console_output(
             job, build_no, offset=m["byte_offset"], limit=len(m["line"]) + slack + 50))
         at = chunk["output"].find(m["line"])
