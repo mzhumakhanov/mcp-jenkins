@@ -9,9 +9,11 @@ schedules them — and scheduling is where the head-of-line blocking lived.
 
 import json
 import threading
+from importlib.metadata import version as package_version
 from unittest.mock import MagicMock
 
 import anyio
+from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 
 import mcp_jenkins_client.tools  # noqa: F401  (registers every tool)
@@ -117,3 +119,23 @@ def test_search_build_console_reports_progress_on_large_logs(mock_client):
         {"job_name": "my-job", "build_number": 1, "pattern": "never-matches"},
     )
     assert progress, "no progress sent while scanning a 300k-line log"
+
+
+def test_server_reports_its_own_version(monkeypatch):
+    """FastMCP has no version setting, so the SDK reported its own (mcp 1.x) instead."""
+    received = {}
+    original_initialize = ClientSession.initialize
+
+    async def capturing_initialize(self):
+        result = await original_initialize(self)
+        received["server_info"] = result.serverInfo
+        return result
+
+    monkeypatch.setattr(ClientSession, "initialize", capturing_initialize)
+
+    async def scenario():
+        async with create_connected_server_and_client_session(mcp):
+            pass
+
+    anyio.run(scenario)
+    assert received["server_info"].version == package_version("mcp-jenkins-client")

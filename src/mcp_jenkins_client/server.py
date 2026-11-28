@@ -3,6 +3,7 @@
 
 import contextvars
 import functools
+from importlib.metadata import PackageNotFoundError, version
 
 import anyio
 import anyio.from_thread
@@ -11,6 +12,13 @@ from mcp.server.fastmcp import FastMCP
 from mcp_jenkins_client.config import Settings
 
 mcp = FastMCP("mcp-jenkins-client")
+
+# FastMCP takes no version, and without one the SDK reports its *own* version
+# in serverInfo. Report ours, from the installed package (pyproject.toml).
+try:
+    mcp._mcp_server.version = version("mcp-jenkins-client")
+except PackageNotFoundError:  # imported from a source tree that was never installed
+    pass
 
 # Set per tool call, inside its worker thread, to a function that relays
 # progress to the MCP client. Unset when a tool is called directly.

@@ -37,6 +37,10 @@ Point it at a **failed Pipeline build**; that exercises the most fragile paths
 
 Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS_URL`, `JENKINS_USERNAME`, `JENKINS_API_TOKEN`. Optional `JENKINS_TIMEOUT` (seconds, default 60) is passed to `jenkins.Jenkins(timeout=...)` — python-jenkins applies it to every request, streamed or not; without it a stalled Jenkins hangs a call forever. They are only read on first tool call, not at startup — bad credentials surface as an error from the first tool invocation.
 
+## Versioning
+
+`version` in `pyproject.toml` is the only source of truth (SemVer, 0.x for now). `server.py` reads it from the installed package metadata and sets it as the MCP `serverInfo` version — FastMCP has no version setting and would otherwise report the mcp SDK's own version. To release: bump `version`, commit, `git tag vX.Y.Z`, push `main` and the tag. No changelog file; write release notes on the tag.
+
 ## Architecture
 
 **Flat tool registry.** A single module-level `FastMCP` instance lives in `server.py`. Every tool is a standalone sync function in a `tools/*.py` module, registered with `@tool()` from `server.py` — **never `@mcp.tool()`**. FastMCP runs sync tools directly on its event loop, so one blocking call (a wait, a slow log stream) froze every other request; `tool()` registers an async wrapper that runs the function in a worker thread and returns the original function, so tests still call it directly. `tests/test_mcp_protocol.py` covers this through the real MCP protocol. `tools/__init__.py` imports every module purely for its registration side effects, and `server.main()` imports `mcp_jenkins_client.tools` before `mcp.run()` — a new tool module is invisible until it is added to `tools/__init__.py`.
