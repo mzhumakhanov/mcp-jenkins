@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
+# SPDX-License-Identifier: MIT
+"""Live smoke test for mcp-jenkins-client against a real Jenkins server.
+
+The unit suite is entirely mock-based. This exercises the paths that can only
+fail against a real server: the progressive-log API, byte-offset exactness on
+CRLF logs, multibranch URL encoding, and the wfapi stage drill-down.
+
+STRICTLY READ-ONLY — never triggers, stops, cancels or deletes anything.
+Credentials come from a .mcp.json (or the environment) and are never printed.
+
+It imports the package directly from src/, so it needs no MCP session and no
+server restart: it tests the code as it exists on disk right now.
+
+Usage:
+    # list candidate jobs (uses ./.mcp.json by default)
+    python3 scripts/verify_live.py
+
+    # verify a specific job; a FAILED Pipeline build exercises the most
+    python3 scripts/verify_live.py --job "folder/my-app/multibranch/feature%2Fmain" --build 31
+
+    # credentials from elsewhere
+    python3 scripts/verify_live.py --mcp-json ~/some/project/.mcp.json --job ...
+"""
+import argparse
+import json
+import os
+import sys
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "src"))
+
+PASS, FAIL = "PASS", "FAIL"
+results = []
+
+
+def check(name, fn):
+    """Run one check, record and print its outcome. Never raises."""
+    try:
+        detail = fn()
+        results.append((PASS, name, detail or ""))
+        print(f"  PASS  {name}" + (f" — {detail}" if detail else ""))
+        return True
+    except AssertionError as e:
+        results.append((FAIL, name, str(e)))
+        print(f"  FAIL  {name} — {e}")
+    except Exception as e:
+        results.append((FAIL, name, f"{type(e).__name__}: {e}"))
+        print(f"  FAIL  {name} — {type(e).__name__}: {e}")
+    return False
+
+
+def load_creds(mcp_json):
+    path = os.path.expanduser(mcp_json)
+    if not os.path.exists(path):
+        raise SystemExit(
+            f"no such file: {path}\n"
+            "Pass --mcp-json, or export JENKINS_URL / JENKINS_USERNAME / JENKINS_API_TOKEN."
+        )
+    with open(path) as fh:
+        cfg = json.load(fh)
+    for name, srv in (cfg.get("mcpServers") or {}).items():
+        env = srv.get("env") or {}
+        if "JENKINS_URL" in env:
+            os.environ.update({k: v for k, v in env.items() if k.startswith("JENKINS_")})
+            print(f"credentials loaded from server '{name}' in {path} (values not shown)")
+            return
+    raise SystemExit(f"no Jenkins server with JENKINS_URL found in {path}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--mcp-json", default=os.path.join(REPO, ".mcp.json"),
+                    help="config to read JENKINS_* from (default: <repo>/.mcp.json)")
+    ap.add_argument("--job", help="full job path, e.g. 'folder/my-app/multibranch/feature%%2Fmain'")
+    ap.add_argument("--build", type=int, help="build number (default: latest)")
+    ap.add_argument("--pattern", default="error|ERROR|FAILED|Traceback",
+                    help="regex for the search round-trip check")
+    args = ap.parse_args()
+
+    if not all(os.environ.get(v) for v in
+               ("JENKINS_URL", "JENKINS_USERNAME", "JENKINS_API_TOKEN")):
+        load_creds(args.mcp_json)
+
+    from mcp_jenkins_client import pagination
+    from mcp_jenkins_client.tools import builds, jobs, system
+
+    print(f"\nJenkins : {os.environ['JENKINS_URL']}")
+    print(f"code    : {os.path.join(REPO, 'src')}\n" + "=" * 72)
+
+    check("auth / get_whoami",
+          lambda: json.loads(system.get_whoami()).get("fullName", "?"))
+
+    if not args.job:
+        print("\nNo --job given. Top-level jobs:\n")
+        for it in json.loads(jobs.list_jobs(limit=15))["items"]:
+            print(f"    {it.get('fullName') or it.get('name')}   [{it.get('color')}]")
+        print("\nRe-run with --job '<name>' to verify the build and log paths.")
+        return 0
+
+    job = args.job
+    build_no = args.build
+    if build_no is None:
+        page = json.loads(builds.list_builds(job, limit=1))
+        assert page["items"], f"no builds found for {job}"
+        build_no = page["items"][0]["number"]
+    print(f"\njob   : {job}\nbuild : #{build_no}\n" + "-" * 72)
+
+    check("build_url encoding",
+          lambda: pagination.build_url(job, build_no).split("/job/")[-1])
+
+    def _status():
+        s = json.loads(builds.get_build_status(job, build_no))
+        assert "building" in s, f"no 'building' field; got {list(s)[:6]}"
+        return f"result={s.get('result')} building={s.get('building')}"
+
+    check("get_build_status (tree-scoped)", _status)
+
+    total = {}
+
+    def _size():
+        _, size, _ = pagination.fetch_console_chunk(job, build_no, 0)
+        total["size"] = size
+        assert size > 0, "X-Text-Size reported 0 — empty log, or header missing"
+        return f"log is {size:,} bytes"
+
+    check("progressiveText reports X-Text-Size", _size)
+
+    def _tail():
+        size = total.get("size", 0)
+        start = max(0, size - 5000)
+        data, _, _ = pagination.fetch_console_chunk(job, build_no, start)
+        assert len(data) <= 20000, (
+            f"tail read from byte {start:,} returned {len(data):,} bytes — the server "
+            "is still sending the whole log, so progressiveText is not being honored"
+        )
+        return f"read from {start:,} returned {len(data):,} bytes (log is {size:,})"
+
+    check("tail read transfers only the tail", _tail)
+
+    found = {}
+
+    def _search():
+        res = json.loads(builds.search_build_console(
+            job, build_no, args.pattern, context_lines=1, max_matches=5))
+        found.update(res)
+        return f"{res['total_matches']} matches over {res['lines_scanned']:,} lines"
+
+    check("search_build_console", _search)
+
+    def _roundtrip():
+        matches = found.get("matches") or []
+        assert matches, "no matches to round-trip (try a different --pattern)"
+        m = matches[0]
+        chunk = json.loads(builds.get_build_console_output(
+            job, build_no, offset=m["byte_offset"], limit=len(m["line"]) + 50))
+        head = chunk["output"][:len(m["line"])]
+        assert head == m["line"], (
+            f"byte_offset {m['byte_offset']} did not land on the matched line\n"
+            f"          expected {m['line'][:60]!r}\n          got      {head[:60]!r}"
+        )
+        return f"offset {m['byte_offset']:,} lands exactly on the matched line"
+
+    check("search byte_offset round-trips", _roundtrip)
+
+    stages = {}
+
+    def _stages():
+        st = json.loads(builds.get_build_stages(job, build_no))
+        stages.update(st)
+        names = [s.get("name") for s in st.get("stages") or []]
+        assert names, "no stages returned (not a Pipeline job?)"
+        assert "_links" not in st["stages"][0], "_links were not stripped"
+        return f"{len(names)} stages: {', '.join(names[:4])}{'...' if len(names) > 4 else ''}"
+
+    if check("get_build_stages", _stages):
+
+        def _stage_log():
+            first = stages["stages"][0]
+            res = json.loads(builds.get_stage_log(job, build_no, first["id"], limit=2000))
+            assert res["total_size"] > 0, (
+                f"stage '{first.get('name')}' yielded 0 bytes — the stageFlowNodes "
+                "fallback found no step logs"
+            )
+            return (f"stage '{first.get('name')}' -> {res['total_size']:,} chars "
+                    f"via {'step nodes' if res['steps'] else 'stage node'}")
+
+        check("get_stage_log (wfapi drill-down)", _stage_log)
+
+        def _failed():
+            res = json.loads(builds.get_failed_stage_log(job, build_no, limit=2000))
+            fs = res.get("failed_stage")
+            if fs is None:
+                return "no failed stage in this build (expected if it succeeded)"
+            assert res.get("output"), f"failed stage '{fs['name']}' returned empty output"
+            return f"failed stage '{fs['name']}' -> {res['total_size']:,} chars"
+
+        check("get_failed_stage_log", _failed)
+
+    def _params():
+        from mcp_jenkins_client.server import get_jenkins_client
+        return f"parameterized={builds._is_parameterized(get_jenkins_client(), job)}"
+
+    check("build_job parameterization probe", _params)
+
+    failures = [r for r in results if r[0] == FAIL]
+    print("\n" + "=" * 72)
+    print(f"{len(results) - len(failures)}/{len(results)} checks passed")
+    if failures:
+        print("\nFAILURES:")
+        for _, name, detail in failures:
+            print(f"  - {name}: {detail}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

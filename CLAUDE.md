@@ -1,0 +1,93 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## Project
+
+`mcp-jenkins-client` — an MCP server exposing Jenkins CI/CD operations as tools for AI assistants. Built on [python-jenkins](https://python-jenkins.readthedocs.io/) and FastMCP (from the `mcp` SDK). 54 tools across 7 modules.
+
+Real-world usage is overwhelmingly one workflow: **trigger a build → wait for it → find out why it failed.** `docs/gap-analysis-2026-07-28.md` quantifies this from session transcripts (77% of all calls were console-log reads). Optimize for that path; the CRUD tools are cold.
+
+## Commands
+
+A `.venv/` is already present in the repo root.
+
+```bash
+.venv/bin/python -m pytest                              # all tests (76)
+.venv/bin/python -m pytest tests/test_tools_jobs.py     # one file
+.venv/bin/python -m pytest -k test_search_jobs_regex    # one test
+.venv/bin/pip install -e ".[dev]"                       # editable install + pytest
+.venv/bin/mcp-jenkins-client                            # run the server (stdio)
+docker build -t mcp-jenkins-client .
+
+.venv/bin/python scripts/verify_live.py                 # live smoke test — lists jobs
+.venv/bin/python scripts/verify_live.py --job "<path>" --build N
+```
+
+There is no linter or formatter configured.
+
+The unit suite is entirely mock-based, so it cannot catch anything that depends
+on a real server. `scripts/verify_live.py` covers that gap: it is read-only,
+imports `src/` directly (so it needs no MCP session and no server restart), and
+reads credentials from `.mcp.json` — which is gitignored and must stay that way.
+Point it at a **failed Pipeline build**; that exercises the most fragile paths
+(progressive-log tail, byte-offset round-trip, wfapi stage drill-down).
+
+## Configuration
+
+Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS_URL`, `JENKINS_USERNAME`, `JENKINS_API_TOKEN`. They are only read on first tool call, not at startup — bad credentials surface as an error from the first tool invocation.
+
+## Architecture
+
+**Flat tool registry.** A single module-level `FastMCP` instance lives in `server.py`. Every tool is a standalone `@mcp.tool()` function in a `tools/*.py` module. `tools/__init__.py` imports every module purely for its registration side effects, and `server.main()` imports `mcp_jenkins_client.tools` before `mcp.run()` — a new tool module is invisible until it is added to `tools/__init__.py`.
+
+**Client lifecycle.** `server.get_jenkins_client()` lazily builds and caches a global `jenkins.Jenkins`. Tools call it per invocation rather than holding a reference. `server.reset_client()` exists for tests; the `mock_client` fixture in `tests/conftest.py` monkeypatches `server_module._jenkins_client` directly, so tools under test transparently receive a `MagicMock`.
+
+**Tests call tool functions directly** (importing them from their module) rather than going through MCP. Assertions check the JSON string returned and the underlying python-jenkins call.
+
+### Pagination — three distinct patterns
+
+Which one a tool uses matters, because two of them are not actually server-side.
+
+1. **Server-side** via `pagination.paginated_request()`. Builds a Jenkins `tree` query with a range specifier (`jobs[name,url,color]{0,50}`) and sends it through `client.jenkins_request()` so python-jenkins handles auth/crumbs. Used by `list_jobs` (non-recursive), `list_nodes`, `list_views`, `get_queue_info`, `list_plugins`. `has_more` is inferred from `len(items) == limit` — there is no total count.
+2. **Client-side over a full fetch**: `list_builds`, `get_running_builds`, `list_jobs(recursive=True)`, `search_jobs`. These pull everything first (`get_all_jobs()`, full job info) then slice. They return a real `total`/`total_matches`. Tool docstrings warn about cost on large instances — keep those warnings when editing.
+3. **Byte-based** for `get_build_console_output` and `get_stage_log`, returning `next_offset` for the caller to chain. `limit` is clamped to `CONSOLE_MAX_BYTES` (100 KB) because larger results blow the MCP client's token cap and get dropped wholesale.
+
+### Console log access
+
+Logs on this workload reach 160 MB+, so the log path has its own rules:
+
+- **Never fetch via `client.get_build_console_output()`** — that hits `/consoleText`, which returns the *entire* log regardless of the window you want. `pagination.fetch_console_chunk()` uses `/logText/progressiveText?start=N` instead, transferring only the tail from `N`, and reads the true total from the `X-Text-Size` header.
+- `pagination.iter_console_lines()` streams via `iter_content` and splits on raw bytes, so `byte_offset` stays exact for CRLF logs (Windows agents emit them). Don't switch it to `iter_lines()` — that strips the terminator and desyncs offsets.
+- `search_build_console` is the intended entry point for "why did this fail". It streams the log once and returns matches with line numbers and byte offsets; those offsets feed back into `get_build_console_output`.
+
+### wfapi is a three-level tree
+
+`get_build_stages` → `get_stage_log` → step logs. The trap: **a stage node's own `/wfapi/log` is usually empty** — Jenkins attaches output to the leaf step nodes. `_collect_stage_log()` therefore falls back to `/execution/node/<id>/wfapi/describe` and concatenates each `stageFlowNodes` entry's log. `get_build_stages` strips the `_links` blob by default (`include_links=True` restores it); the stage `id` is all the log tools need.
+
+`get_failed_stage_log` is the one-call shortcut: first stage with status in `FAILED_STATUSES`, tail of its log.
+
+### Blocking tools
+
+`wait_for_build` and `wait_for_queue_item` block server-side, bounded by `timeout_seconds` (default 300, max 3600). On expiry they return the current state with `timed_out: true` rather than raising, so the caller re-invokes to keep waiting — that keeps each call inside MCP client request timeouts. `get_build_status` is the cheap `tree=`-scoped poll primitive both are built on; prefer it over `get_build_info` when you only need result/building.
+
+Recursive/search results are deliberately stripped to `name`/`url`/`color`/`fullname` — `get_all_jobs()` returns deeply nested structures that otherwise blow up the response (commit `fbd2530`).
+
+### Jenkins HTTP quirks (learned the hard way — see git log)
+
+- Pass an unprepared `requests.Request` to `client.jenkins_request()`, never a `PreparedRequest`. python-jenkins calls `.prepare()` itself and expects a `cookies` attribute; a manually built `PreparedRequest` breaks auth (commits `16ca611`, `2a918f2`).
+- Build URLs via `pagination.job_url()` / `pagination.build_url()`. They mirror python-jenkins' own `_get_job_folder` + `_get_encoded_params` encoding, so a multibranch job name that already contains `%2F` becomes `%252F` — which is what Jenkins actually expects (commit `1862f1d`). `pagination.build_job_url_path()` does the equivalent for folder paths in `list_jobs`.
+- Recursive job listing always searches all folder depths; a `folder_depth` parameter was tried and removed (commits `c0cda91`, `0b83a37`).
+- `python-jenkins`' `build_job_url` routes to `/build` whenever `parameters` is falsy, and Jenkins answers **400** for a parameterized job. `build_job` works around it by checking `get_job_info` for a `ParametersDefinitionProperty` and calling `buildWithParameters` (plus a 400 retry as backstop).
+- `stop_build`'s 401 on some instances is **server-side** — it reproduces with raw `curl`, and python-jenkins does attach a CSRF crumb. The `/stop` → `/term` → `/kill` escalation is best-effort; don't claim it fixes the 401.
+
+### Return conventions
+
+Tools return `str`, never dicts. `dict`/`list` results are `json.dumps()`-ed; XML config and console text are returned raw; mutations return `{"result": true}`; `build_job` returns `{"queue_id": N}`; existence checks return `{"exists": bool}`. `get_build_artifact` returns text directly, falling back to `{"encoding": "base64", "content": ...}` on `UnicodeDecodeError`.
+
+No custom exception wrapping, no retries, no caching — python-jenkins exceptions propagate to FastMCP, which turns them into MCP errors.
+
+## Docs
+
+- `docs/gap-analysis-2026-07-28.md` — evidence-based review of ~30 session transcripts: which tools are actually used (8 of 48 at the time), where the MCP was bypassed for raw `curl`, and the reasoning behind the log/wait tooling above. Read this before adding tools; it is the record of what the workload really is.
+- `docs/superpowers/specs/2026-05-07-jenkins-mcp-server-design.md` — original design spec (tool inventory, pagination strategy, and an out-of-scope list: SSL config, multi-instance, Blue Ocean API, credential/promotion management, plugin installation, log streaming). Its "47 tools" count is stale. Note it specified `/logText/progressiveText` from the start — that was only implemented on 2026-07-28.
