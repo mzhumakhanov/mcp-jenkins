@@ -13,7 +13,7 @@ Real-world usage is overwhelmingly one workflow: **trigger a build → wait for 
 A `.venv/` is already present in the repo root.
 
 ```bash
-.venv/bin/python -m pytest                              # all tests (76)
+.venv/bin/python -m pytest                              # all tests (121)
 .venv/bin/python -m pytest tests/test_tools_jobs.py     # one file
 .venv/bin/python -m pytest -k test_search_jobs_regex    # one test
 .venv/bin/pip install -e ".[dev]"                       # editable install + pytest
@@ -35,11 +35,11 @@ Point it at a **failed Pipeline build**; that exercises the most fragile paths
 
 ## Configuration
 
-Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS_URL`, `JENKINS_USERNAME`, `JENKINS_API_TOKEN`. They are only read on first tool call, not at startup — bad credentials surface as an error from the first tool invocation.
+Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS_URL`, `JENKINS_USERNAME`, `JENKINS_API_TOKEN`. Optional `JENKINS_TIMEOUT` (seconds, default 60) is passed to `jenkins.Jenkins(timeout=...)` — python-jenkins applies it to every request, streamed or not; without it a stalled Jenkins hangs a call forever. They are only read on first tool call, not at startup — bad credentials surface as an error from the first tool invocation.
 
 ## Architecture
 
-**Flat tool registry.** A single module-level `FastMCP` instance lives in `server.py`. Every tool is a standalone `@mcp.tool()` function in a `tools/*.py` module. `tools/__init__.py` imports every module purely for its registration side effects, and `server.main()` imports `mcp_jenkins_client.tools` before `mcp.run()` — a new tool module is invisible until it is added to `tools/__init__.py`.
+**Flat tool registry.** A single module-level `FastMCP` instance lives in `server.py`. Every tool is a standalone sync function in a `tools/*.py` module, registered with `@tool()` from `server.py` — **never `@mcp.tool()`**. FastMCP runs sync tools directly on its event loop, so one blocking call (a wait, a slow log stream) froze every other request; `tool()` registers an async wrapper that runs the function in a worker thread and returns the original function, so tests still call it directly. `tests/test_mcp_protocol.py` covers this through the real MCP protocol. `tools/__init__.py` imports every module purely for its registration side effects, and `server.main()` imports `mcp_jenkins_client.tools` before `mcp.run()` — a new tool module is invisible until it is added to `tools/__init__.py`.
 
 **Client lifecycle.** `server.get_jenkins_client()` lazily builds and caches a global `jenkins.Jenkins`. Tools call it per invocation rather than holding a reference. `server.reset_client()` exists for tests; the `mock_client` fixture in `tests/conftest.py` monkeypatches `server_module._jenkins_client` directly, so tools under test transparently receive a `MagicMock`.
 
@@ -69,7 +69,7 @@ Logs on this workload reach 160 MB+, so the log path has its own rules:
 
 ### Blocking tools
 
-`wait_for_build` and `wait_for_queue_item` block server-side, bounded by `timeout_seconds` (default 300, max 3600). On expiry they return the current state with `timed_out: true` rather than raising, so the caller re-invokes to keep waiting — that keeps each call inside MCP client request timeouts. `get_build_status` is the cheap `tree=`-scoped poll primitive both are built on; prefer it over `get_build_info` when you only need result/building.
+`wait_for_build` and `wait_for_queue_item` block server-side, bounded by `timeout_seconds` (default 300, max 3600). On expiry they return the current state with `timed_out: true` rather than raising, so the caller re-invokes to keep waiting — that keeps each call inside MCP client request timeouts. While they wait they call `server.report_progress()` (as does `search_build_console`, every `PROGRESS_EVERY_LINES` lines), which relays MCP progress notifications from the worker thread so the client does not abort a silent call as idle; it is a no-op outside an MCP request. Claude Code still moves any call longer than ~2 min to the background — that is client policy and harmless, the result arrives as a notification. `get_build_status` is the cheap `tree=`-scoped poll primitive both are built on; prefer it over `get_build_info` when you only need result/building.
 
 Recursive/search results are deliberately stripped to `name`/`url`/`color`/`fullname` — `get_all_jobs()` returns deeply nested structures that otherwise blow up the response (commit `fbd2530`).
 

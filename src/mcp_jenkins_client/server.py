@@ -1,11 +1,66 @@
 # SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
 # SPDX-License-Identifier: MIT
 
+import contextvars
+import functools
+
+import anyio
+import anyio.from_thread
 import jenkins
 from mcp.server.fastmcp import FastMCP
 from mcp_jenkins_client.config import Settings
 
 mcp = FastMCP("mcp-jenkins-client")
+
+# Set per tool call, inside its worker thread, to a function that relays
+# progress to the MCP client. Unset when a tool is called directly.
+_progress_sender: contextvars.ContextVar = contextvars.ContextVar("_progress_sender", default=None)
+
+
+def report_progress(progress: float, total: float | None = None, message: str | None = None) -> None:
+    """Send an MCP progress notification for the tool call running in this thread.
+
+    Long calls that stay silent look dead to the client, which aborts them.
+    A no-op when the tool was called directly (tests, scripts) or the client
+    sent no progress token.
+    """
+    send = _progress_sender.get()
+    if send is not None:
+        send(progress, total, message)
+
+
+def tool():
+    """Register a sync function as an MCP tool that runs in a worker thread.
+
+    FastMCP calls sync tools directly on its event loop, so one blocking call
+    (wait_for_build sleeping between polls, a slow log stream) stalled every
+    other request until it returned. The function itself is returned unchanged,
+    so tests and scripts keep calling it directly.
+    """
+    def decorator(fn):
+        @functools.wraps(fn)  # FastMCP reads the signature through __wrapped__
+        async def run_in_thread(**kwargs):
+            ctx = mcp.get_context()
+
+            def send(progress, total, message):
+                try:
+                    anyio.from_thread.run(ctx.report_progress, progress, total, message)
+                except Exception:
+                    pass  # best-effort: a lost progress update must not fail the call
+
+            def call():
+                token = _progress_sender.set(send)
+                try:
+                    return fn(**kwargs)
+                finally:
+                    _progress_sender.reset(token)
+
+            return await anyio.to_thread.run_sync(call)
+
+        mcp.add_tool(run_in_thread)
+        return fn
+
+    return decorator
 
 _jenkins_client: jenkins.Jenkins | None = None
 
@@ -18,6 +73,7 @@ def get_jenkins_client() -> jenkins.Jenkins:
             settings.jenkins_url,
             username=settings.jenkins_username,
             password=settings.jenkins_api_token,
+            timeout=settings.jenkins_timeout,
         )
     return _jenkins_client
 

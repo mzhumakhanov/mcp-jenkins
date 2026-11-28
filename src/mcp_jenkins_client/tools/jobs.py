@@ -4,11 +4,11 @@
 import json
 import re
 
-from mcp_jenkins_client.server import mcp, get_jenkins_client
+from mcp_jenkins_client.server import tool, get_jenkins_client
 from mcp_jenkins_client.pagination import paginated_request, build_job_url_path
 
 
-@mcp.tool()
+@tool()
 def list_jobs(
     offset: int = 0,
     limit: int = 50,
@@ -58,21 +58,21 @@ def list_jobs(
     )
 
 
-@mcp.tool()
+@tool()
 def get_job_info(job_name: str) -> str:
     """Get full details for a Jenkins job including status, health, and build history."""
     client = get_jenkins_client()
     return json.dumps(client.get_job_info(job_name))
 
 
-@mcp.tool()
+@tool()
 def get_job_config(job_name: str) -> str:
     """Get the XML configuration of a Jenkins job."""
     client = get_jenkins_client()
     return client.get_job_config(job_name)
 
 
-@mcp.tool()
+@tool()
 def create_job(job_name: str, config_xml: str) -> str:
     """Create a new Jenkins job from an XML configuration string."""
     client = get_jenkins_client()
@@ -80,7 +80,7 @@ def create_job(job_name: str, config_xml: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def reconfig_job(job_name: str, config_xml: str) -> str:
     """Update the XML configuration of an existing Jenkins job."""
     client = get_jenkins_client()
@@ -88,7 +88,7 @@ def reconfig_job(job_name: str, config_xml: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def copy_job(from_name: str, to_name: str) -> str:
     """Copy a Jenkins job to a new name."""
     client = get_jenkins_client()
@@ -96,7 +96,7 @@ def copy_job(from_name: str, to_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def rename_job(from_name: str, to_name: str) -> str:
     """Rename an existing Jenkins job."""
     client = get_jenkins_client()
@@ -104,7 +104,7 @@ def rename_job(from_name: str, to_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def delete_job(job_name: str) -> str:
     """Permanently delete a Jenkins job."""
     client = get_jenkins_client()
@@ -112,7 +112,7 @@ def delete_job(job_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def enable_job(job_name: str) -> str:
     """Enable a disabled Jenkins job."""
     client = get_jenkins_client()
@@ -120,7 +120,7 @@ def enable_job(job_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def disable_job(job_name: str) -> str:
     """Disable a Jenkins job, preventing builds from running."""
     client = get_jenkins_client()
@@ -128,14 +128,14 @@ def disable_job(job_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def job_exists(job_name: str) -> str:
     """Check whether a Jenkins job exists."""
     client = get_jenkins_client()
     return json.dumps({"exists": client.job_exists(job_name)})
 
 
-@mcp.tool()
+@tool()
 def create_folder(folder_name: str) -> str:
     """Create a new folder in Jenkins for organizing jobs."""
     client = get_jenkins_client()
@@ -143,7 +143,7 @@ def create_folder(folder_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def set_next_build_number(job_name: str, number: int) -> str:
     """Set the next build number for a Jenkins job."""
     client = get_jenkins_client()
@@ -151,7 +151,7 @@ def set_next_build_number(job_name: str, number: int) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def search_jobs(
     pattern: str,
     offset: int = 0,

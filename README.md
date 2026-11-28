@@ -23,6 +23,7 @@ Set the following environment variables:
 | `JENKINS_URL` | Yes | Jenkins server URL |
 | `JENKINS_USERNAME` | Yes | Jenkins username |
 | `JENKINS_API_TOKEN` | Yes | Jenkins API token |
+| `JENKINS_TIMEOUT` | No | Per-request HTTP timeout in seconds (default `60`) |
 
 ### Claude Desktop / Claude Code
 

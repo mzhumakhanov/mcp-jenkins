@@ -3,11 +3,11 @@
 
 import json
 
-from mcp_jenkins_client.server import mcp, get_jenkins_client
+from mcp_jenkins_client.server import tool, get_jenkins_client
 from mcp_jenkins_client.pagination import paginated_request
 
 
-@mcp.tool()
+@tool()
 def list_plugins(offset: int = 0, limit: int = 50) -> str:
     """List installed Jenkins plugins with server-side pagination. Start with a small limit and paginate — Jenkins instances often have 100+ plugins installed."""
     return json.dumps(
@@ -21,7 +21,7 @@ def list_plugins(offset: int = 0, limit: int = 50) -> str:
     )
 
 
-@mcp.tool()
+@tool()
 def get_plugin_info(plugin_name: str) -> str:
     """Get full details for a specific installed Jenkins plugin."""
     client = get_jenkins_client()

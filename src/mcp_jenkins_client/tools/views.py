@@ -3,11 +3,11 @@
 
 import json
 
-from mcp_jenkins_client.server import mcp, get_jenkins_client
+from mcp_jenkins_client.server import tool, get_jenkins_client
 from mcp_jenkins_client.pagination import paginated_request
 
 
-@mcp.tool()
+@tool()
 def list_views(offset: int = 0, limit: int = 50) -> str:
     """List Jenkins views with server-side pagination. Start with a small limit and paginate as needed."""
     return json.dumps(
@@ -21,14 +21,14 @@ def list_views(offset: int = 0, limit: int = 50) -> str:
     )
 
 
-@mcp.tool()
+@tool()
 def get_view_config(view_name: str) -> str:
     """Get the XML configuration of a Jenkins view."""
     client = get_jenkins_client()
     return client.get_view_config(view_name)
 
 
-@mcp.tool()
+@tool()
 def create_view(view_name: str, config_xml: str) -> str:
     """Create a new Jenkins view from an XML configuration string."""
     client = get_jenkins_client()
@@ -36,7 +36,7 @@ def create_view(view_name: str, config_xml: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def reconfig_view(view_name: str, config_xml: str) -> str:
     """Update the XML configuration of an existing Jenkins view."""
     client = get_jenkins_client()
@@ -44,7 +44,7 @@ def reconfig_view(view_name: str, config_xml: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def delete_view(view_name: str) -> str:
     """Permanently delete a Jenkins view."""
     client = get_jenkins_client()
@@ -52,7 +52,7 @@ def delete_view(view_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def view_exists(view_name: str) -> str:
     """Check whether a Jenkins view exists."""
     client = get_jenkins_client()

@@ -8,3 +8,6 @@ class Settings(BaseSettings):
     jenkins_url: str
     jenkins_username: str
     jenkins_api_token: str
+    # Per-request HTTP timeout in seconds (connect, and each read while streaming).
+    # python-jenkins otherwise never times out, so a stalled server hangs a call.
+    jenkins_timeout: float = 60.0

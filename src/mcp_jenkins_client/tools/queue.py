@@ -4,13 +4,13 @@
 import json
 import time
 
-from mcp_jenkins_client.server import mcp, get_jenkins_client
+from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
 from mcp_jenkins_client.pagination import paginated_request
 
 WAIT_MAX_SECONDS = 3600
 
 
-@mcp.tool()
+@tool()
 def get_queue_info(offset: int = 0, limit: int = 50) -> str:
     """List queued items waiting to be built, with server-side pagination. Start with a small limit and paginate — busy instances may have many queued items."""
     return json.dumps(
@@ -24,14 +24,14 @@ def get_queue_info(offset: int = 0, limit: int = 50) -> str:
     )
 
 
-@mcp.tool()
+@tool()
 def get_queue_item(queue_id: int) -> str:
     """Get full details for a specific queued item by its queue ID."""
     client = get_jenkins_client()
     return json.dumps(client.get_queue_item(queue_id))
 
 
-@mcp.tool()
+@tool()
 def wait_for_queue_item(
     queue_id: int,
     timeout_seconds: int = 300,
@@ -87,10 +87,12 @@ def wait_for_queue_item(
                 "polls": polls,
                 "note": "still queued; call wait_for_queue_item again to keep waiting",
             })
+        elapsed = timeout_seconds - remaining
+        report_progress(round(elapsed), timeout_seconds, item.get("why") or "still queued")
         time.sleep(min(poll_interval_seconds, remaining))
 
 
-@mcp.tool()
+@tool()
 def cancel_queue_item(queue_id: int) -> str:
     """Cancel a queued build by its queue ID."""
     client = get_jenkins_client()

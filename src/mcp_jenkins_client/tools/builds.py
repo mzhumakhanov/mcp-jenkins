@@ -9,7 +9,7 @@ from collections import deque
 
 import requests as req_lib
 
-from mcp_jenkins_client.server import mcp, get_jenkins_client
+from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
 from mcp_jenkins_client.pagination import (
     build_url,
     fetch_console_chunk,
@@ -23,10 +23,12 @@ CONSOLE_MAX_BYTES = 100_000
 SEARCH_CHAR_BUDGET = 200_000
 MAX_LINE_CHARS = 2_000
 WAIT_MAX_SECONDS = 3600
+# How often search_build_console tells the client it is still scanning.
+PROGRESS_EVERY_LINES = 100_000
 FAILED_STATUSES = ("FAILED", "UNSTABLE", "ABORTED")
 
 
-@mcp.tool()
+@tool()
 def list_builds(job_name: str, offset: int = 0, limit: int = 50) -> str:
     """List builds for a Jenkins job with pagination. Start with a small limit (10-20) and paginate as needed — long-lived jobs may have thousands of builds."""
     client = get_jenkins_client()
@@ -87,7 +89,7 @@ def _build_with_parameters(client, job_name: str, parameters: dict | None) -> in
     return int(match.group(1))
 
 
-@mcp.tool()
+@tool()
 def build_job(job_name: str, parameters: dict | None = None) -> str:
     """Trigger a build for a Jenkins job. Returns the queue item ID for tracking.
 
@@ -133,7 +135,7 @@ def _fetch_status(job_name: str, build_number: int) -> dict:
     return json.loads(client.jenkins_request(req).text)
 
 
-@mcp.tool()
+@tool()
 def get_build_status(job_name: str, build_number: int) -> str:
     """Get just the status of a build — result, building, duration, timestamp.
 
@@ -143,7 +145,7 @@ def get_build_status(job_name: str, build_number: int) -> str:
     return json.dumps(_fetch_status(job_name, build_number))
 
 
-@mcp.tool()
+@tool()
 def wait_for_build(
     job_name: str,
     build_number: int,
@@ -175,17 +177,20 @@ def wait_for_build(
                 "polls": polls,
                 "note": "still building; call wait_for_build again to keep waiting",
             })
+        elapsed = timeout_seconds - remaining
+        report_progress(round(elapsed), timeout_seconds,
+                        f"build #{build_number} still running ({round(elapsed)}s waited)")
         time.sleep(min(poll_interval_seconds, remaining))
 
 
-@mcp.tool()
+@tool()
 def get_build_info(job_name: str, build_number: int) -> str:
     """Get full details for a specific build including result, duration, and parameters. For just the status, prefer get_build_status."""
     client = get_jenkins_client()
     return json.dumps(client.get_build_info(job_name, build_number))
 
 
-@mcp.tool()
+@tool()
 def get_build_console_output(job_name: str, build_number: int, offset: int = 0, limit: int = 10000) -> str:
     """Read a byte range of a build's console log.
 
@@ -218,7 +223,7 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
     return json.dumps(result)
 
 
-@mcp.tool()
+@tool()
 def search_build_console(
     job_name: str,
     build_number: int,
@@ -260,6 +265,8 @@ def search_build_console(
 
     for lineno, byte_offset, line in iter_console_lines(job_name, build_number):
         lines_scanned = lineno
+        if lineno % PROGRESS_EVERY_LINES == 0:
+            report_progress(lineno, None, f"scanned {lineno} lines, {total_matches} matches")
         clipped = line[:MAX_LINE_CHARS]
 
         for entry in list(pending):
@@ -295,14 +302,14 @@ def search_build_console(
     })
 
 
-@mcp.tool()
+@tool()
 def get_build_env_vars(job_name: str, build_number: int) -> str:
     """Get environment variables used in a specific build."""
     client = get_jenkins_client()
     return json.dumps(client.get_build_env_vars(job_name, build_number))
 
 
-@mcp.tool()
+@tool()
 def get_build_test_report(job_name: str, build_number: int) -> str:
     """Get test results for a specific build including pass/fail/skip counts."""
     client = get_jenkins_client()
@@ -317,7 +324,7 @@ def _strip_links(obj):
     return obj
 
 
-@mcp.tool()
+@tool()
 def get_build_stages(job_name: str, build_number: int, include_links: bool = False) -> str:
     """Get pipeline stage information for a build (requires Pipeline job).
 
@@ -371,7 +378,7 @@ def _collect_stage_log(job_name: str, build_number: int, stage_id: str):
     return "\n".join(parts), steps
 
 
-@mcp.tool()
+@tool()
 def get_stage_log(
     job_name: str,
     build_number: int,
@@ -401,7 +408,7 @@ def get_stage_log(
     })
 
 
-@mcp.tool()
+@tool()
 def get_failed_stage_log(job_name: str, build_number: int, limit: int = 10000) -> str:
     """Find the first failed pipeline stage of a build and return the tail of its log.
 
@@ -441,7 +448,7 @@ def get_failed_stage_log(job_name: str, build_number: int, limit: int = 10000) -
     })
 
 
-@mcp.tool()
+@tool()
 def stop_build(job_name: str, build_number: int) -> str:
     """Stop a running build, escalating through /stop, /term and /kill.
 
@@ -474,7 +481,7 @@ def stop_build(job_name: str, build_number: int) -> str:
     })
 
 
-@mcp.tool()
+@tool()
 def delete_build(job_name: str, build_number: int) -> str:
     """Permanently delete a build from the build history."""
     client = get_jenkins_client()
@@ -482,7 +489,7 @@ def delete_build(job_name: str, build_number: int) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def get_build_artifact(job_name: str, build_number: int, artifact_path: str) -> str:
     """Download a build artifact by its relative path. Returns text content directly, or base64-encoded content for binary files."""
     client = get_jenkins_client()
@@ -498,7 +505,7 @@ def get_build_artifact(job_name: str, build_number: int, artifact_path: str) -> 
         })
 
 
-@mcp.tool()
+@tool()
 def get_running_builds(offset: int = 0, limit: int = 50) -> str:
     """List currently running builds across all nodes. Note: fetches all running builds first, then paginates client-side. On large instances with many executors this may be slow. Use offset/limit to paginate through results."""
     client = get_jenkins_client()

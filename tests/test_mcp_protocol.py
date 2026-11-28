@@ -1,0 +1,119 @@
+# SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
+# SPDX-License-Identifier: MIT
+
+"""Tests that go through the real MCP protocol (in-memory client <-> server).
+
+Everything else calls tool functions directly, which cannot see how FastMCP
+schedules them — and scheduling is where the head-of-line blocking lived.
+"""
+
+import json
+import threading
+from unittest.mock import MagicMock
+
+import anyio
+from mcp.shared.memory import create_connected_server_and_client_session
+
+import mcp_jenkins_client.tools  # noqa: F401  (registers every tool)
+from mcp_jenkins_client.server import mcp
+
+
+def test_blocking_tool_does_not_stall_other_calls(mock_client):
+    """A tool blocked on Jenkins (a long wait, a stalled read) must not freeze the server.
+
+    FastMCP runs sync tools directly on its event loop, so one blocking call
+    used to stall every other request behind it.
+    """
+    release = threading.Event()
+    version_returned = threading.Event()
+
+    def slow_version():
+        release.wait(3)  # safety cap: a blocked loop can never set `release`
+        version_returned.set()
+        return "2.401"
+
+    mock_client.get_version.side_effect = slow_version
+    mock_client.get_whoami.return_value = {"id": "someone"}
+
+    async def scenario():
+        async with create_connected_server_and_client_session(mcp) as client:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(client.call_tool, "get_version", {})
+                await anyio.sleep(0.2)  # let get_version start and block
+                try:
+                    result = await client.call_tool("get_whoami", {})
+                    # Snapshot before releasing: did whoami overtake the blocked call?
+                    return result, version_returned.is_set()
+                finally:
+                    release.set()
+
+    result, version_already_returned = anyio.run(scenario)
+    assert '"someone"' in result.content[0].text
+    assert not version_already_returned, "get_whoami waited behind the blocked get_version"
+
+
+# --- progress notifications --------------------------------------------------
+#
+# A long call that sends nothing looks dead: the client aborted wait_for_build
+# and search_build_console after long silences. Progress keeps them alive.
+
+
+def _call_collecting_progress(name: str, args: dict):
+    progress: list[tuple] = []
+
+    async def on_progress(value, total, message):
+        progress.append((value, total, message))
+
+    async def scenario():
+        async with create_connected_server_and_client_session(mcp) as client:
+            return await client.call_tool(name, args, progress_callback=on_progress)
+
+    result = anyio.run(scenario)
+    assert not result.isError, result.content[0].text
+    return result, progress
+
+
+def _json_response(payload: dict):
+    resp = MagicMock()
+    resp.text = json.dumps(payload)
+    return resp
+
+
+def test_wait_for_build_reports_progress_while_waiting(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = [
+        _json_response({"number": 42, "building": True, "result": None}),
+        _json_response({"number": 42, "building": False, "result": "SUCCESS"}),
+    ]
+    result, progress = _call_collecting_progress(
+        "wait_for_build",
+        {"job_name": "my-job", "build_number": 42, "poll_interval_seconds": 2},
+    )
+    assert json.loads(result.content[0].text)["result"] == "SUCCESS"
+    assert progress, "no progress sent while the build was still running"
+
+
+def test_wait_for_queue_item_reports_why_it_is_waiting(mock_client):
+    mock_client.get_queue_item.side_effect = [
+        {"id": 100, "why": "Waiting for next available executor"},
+        {"id": 100, "executable": {"number": 25, "url": "http://j/job/x/25/"}},
+    ]
+    _, progress = _call_collecting_progress(
+        "wait_for_queue_item", {"queue_id": 100, "poll_interval_seconds": 1}
+    )
+    assert any("next available executor" in (msg or "") for _, _, msg in progress)
+
+
+def test_search_build_console_reports_progress_on_large_logs(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    body = b"just a line\n" * 300_000
+    stream = MagicMock()
+    stream.iter_content.side_effect = lambda chunk_size=None: (
+        body[i : i + 65536] for i in range(0, len(body), 65536)
+    )
+    mock_client.jenkins_request.return_value = stream
+    _, progress = _call_collecting_progress(
+        "search_build_console",
+        {"job_name": "my-job", "build_number": 1, "pattern": "never-matches"},
+    )
+    assert progress, "no progress sent while scanning a 300k-line log"

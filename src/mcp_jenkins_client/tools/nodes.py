@@ -3,11 +3,11 @@
 
 import json
 
-from mcp_jenkins_client.server import mcp, get_jenkins_client
+from mcp_jenkins_client.server import tool, get_jenkins_client
 from mcp_jenkins_client.pagination import paginated_request
 
 
-@mcp.tool()
+@tool()
 def list_nodes(offset: int = 0, limit: int = 50) -> str:
     """List Jenkins agent nodes with server-side pagination. Start with a small limit (10-20) and paginate — large instances may have hundreds of nodes."""
     return json.dumps(
@@ -21,21 +21,21 @@ def list_nodes(offset: int = 0, limit: int = 50) -> str:
     )
 
 
-@mcp.tool()
+@tool()
 def get_node_info(node_name: str) -> str:
     """Get full details for a Jenkins agent node."""
     client = get_jenkins_client()
     return json.dumps(client.get_node_info(node_name))
 
 
-@mcp.tool()
+@tool()
 def get_node_config(node_name: str) -> str:
     """Get the XML configuration of a Jenkins agent node."""
     client = get_jenkins_client()
     return client.get_node_config(node_name)
 
 
-@mcp.tool()
+@tool()
 def delete_node(node_name: str) -> str:
     """Permanently delete a Jenkins agent node."""
     client = get_jenkins_client()
@@ -43,7 +43,7 @@ def delete_node(node_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def enable_node(node_name: str) -> str:
     """Enable a disabled Jenkins agent node."""
     client = get_jenkins_client()
@@ -51,7 +51,7 @@ def enable_node(node_name: str) -> str:
     return json.dumps({"result": True})
 
 
-@mcp.tool()
+@tool()
 def disable_node(node_name: str, message: str = "") -> str:
     """Disable a Jenkins agent node with an optional reason message."""
     client = get_jenkins_client()
