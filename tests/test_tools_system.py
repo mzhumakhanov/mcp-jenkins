@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: MIT
 
 import json
+from unittest.mock import MagicMock
+
+import pytest
 from mcp_jenkins_client.tools.system import (
     get_server_info,
     get_whoami,
@@ -26,11 +29,22 @@ def test_get_whoami(mock_client):
     mock_client.get_whoami.assert_called_once()
 
 
+def _response_with_headers(headers: dict):
+    resp = MagicMock()
+    resp.headers = headers
+    return resp
+
+
 def test_get_version(mock_client):
-    mock_client.get_version.return_value = "2.450"
-    result = get_version()
-    assert result == "2.450"
-    mock_client.get_version.assert_called_once()
+    mock_client.jenkins_request.return_value = _response_with_headers({"X-Jenkins": "2.450"})
+    assert get_version() == "2.450"
+
+
+def test_get_version_explains_a_missing_header(mock_client):
+    """python-jenkins raised a bare KeyError('x-jenkins') when a reverse proxy strips the header."""
+    mock_client.jenkins_request.return_value = _response_with_headers({"Server": "nginx"})
+    with pytest.raises(RuntimeError, match="X-Jenkins"):
+        get_version()
 
 
 def test_quiet_down(mock_client):

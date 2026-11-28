@@ -2,8 +2,12 @@
 # SPDX-License-Identifier: MIT
 
 import json
+from urllib.parse import urlsplit
+
+import jenkins
 import pytest
 import requests
+from requests.structures import CaseInsensitiveDict
 from unittest.mock import MagicMock
 from mcp_jenkins_client.tools.builds import (
     list_builds,
@@ -64,6 +68,32 @@ def test_list_builds(mock_client):
     mock_client.get_job_info.assert_called_once_with("my-job")
 
 
+def test_list_builds_include_parameters_returns_result_and_parameters(mock_client):
+    """Agents scraped actions[parameters] by hand to copy a known-good build's settings."""
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.return_value = json_response({"builds": [
+        {"number": 12, "url": "http://j/job/x/12/", "result": "SUCCESS", "actions": [
+            {"_class": "hudson.model.CauseAction"},
+            {"_class": "hudson.model.ParametersAction", "parameters": [
+                {"name": "RUN_TESTS", "value": True},
+                {"name": "TARGET", "value": "qemu"},
+            ]},
+            {},
+        ]},
+        {"number": 11, "url": "http://j/job/x/11/", "result": "FAILURE", "actions": [{}]},
+    ]})
+
+    result = json.loads(list_builds(job_name="my-job", include_parameters=True))
+
+    assert result["items"][0] == {
+        "number": 12, "url": "http://j/job/x/12/", "result": "SUCCESS",
+        "parameters": {"RUN_TESTS": True, "TARGET": "qemu"},
+    }
+    assert result["items"][1]["parameters"] == {}
+    assert result["total"] == 2
+    mock_client.get_job_info.assert_not_called()
+
+
 # --- build_job -------------------------------------------------------------
 
 
@@ -84,7 +114,7 @@ def test_build_job_param_check_is_tree_scoped(mock_client):
     mock_client.build_job.return_value = 42
     build_job(job_name="my-job")
     req = mock_client.jenkins_request.call_args[0][0]
-    assert req.params["tree"] == "property[_class]"
+    assert "builds" not in req.params["tree"]
     mock_client.get_job_info.assert_not_called()
 
 
@@ -138,6 +168,62 @@ def test_build_job_propagates_non_400_errors(mock_client):
     mock_client.build_job.side_effect = err
     with pytest.raises(requests.HTTPError):
         build_job(job_name="my-job")
+
+
+class FakeTransport(requests.adapters.BaseAdapter):
+    """Serves canned responses to a real python-jenkins client, recording each request."""
+
+    def __init__(self, routes):
+        super().__init__()
+        self.routes = routes  # {(method, path): (status, headers, body)}
+        self.seen = []
+
+    def send(self, request, **kwargs):
+        key = (request.method, urlsplit(request.url).path)
+        self.seen.append(key)
+        status, headers, body = self.routes.get(key, (404, {}, b""))
+        resp = requests.Response()
+        resp.status_code, resp.reason = status, str(status)
+        resp.headers = CaseInsensitiveDict(headers)
+        resp._content = body
+        resp.url, resp.request = request.url, request
+        return resp
+
+    def close(self):
+        pass
+
+
+def real_client_on(monkeypatch, routes):
+    client = jenkins.Jenkins("https://jenkins.example.com", username="u", password="t", timeout=5)
+    transport = FakeTransport(routes)
+    client._session.mount("https://", transport)
+    import mcp_jenkins_client.server as server_module
+    monkeypatch.setattr(server_module, "_jenkins_client", client)
+    return transport
+
+
+def test_build_job_on_multibranch_project_triggers_scan(monkeypatch):
+    """POST /build on a multibranch project starts branch indexing and answers 302.
+
+    python-jenkins followed that redirect to the folder's HTML page, which can
+    answer 401 even with valid credentials (seen live behind an auth proxy), so
+    a scan that had already started was reported as an auth failure.
+    """
+    job = "/job/folder/job/app/"
+    transport = real_client_on(monkeypatch, {
+        ("GET", job + "api/json"): (200, {}, json.dumps({
+            "_class": "org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject",
+            "property": [],
+        }).encode()),
+        ("POST", job + "build"): (302, {"Location": job}, b""),
+        ("GET", job): (401, {}, b"Unauthorized"),
+    })
+
+    result = json.loads(build_job(job_name="folder/app"))
+
+    assert result["scan_triggered"] is True
+    assert transport.seen.count(("POST", job + "build")) == 1
+    assert ("GET", job) not in transport.seen, "followed the redirect to the HTML page"
 
 
 # --- status / waiting ------------------------------------------------------

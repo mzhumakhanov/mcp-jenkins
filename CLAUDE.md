@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 `mcp-jenkins-client` — an MCP server exposing Jenkins CI/CD operations as tools for AI assistants. Built on [python-jenkins](https://python-jenkins.readthedocs.io/) and FastMCP (from the `mcp` SDK). 54 tools across 7 modules.
 
-Real-world usage is overwhelmingly one workflow: **trigger a build → wait for it → find out why it failed.** `docs/gap-analysis-2026-07-28.md` quantifies this from session transcripts (77% of all calls were console-log reads). Optimize for that path; the CRUD tools are cold.
+Real-world usage is overwhelmingly one workflow: **trigger a build → wait for it → find out why it failed.** `docs/gap-analysis-2026-07-28.md` quantifies this from session transcripts (77% of all calls were console-log reads in July 2026). A November 2026 sample of 612 calls, after the log tools shipped, shows the same loop: `search_build_console` 42%, `build_job` 12%, the two wait tools 15%, raw console reads down to 4%. Optimize for that path; the CRUD tools are cold.
 
 ## Commands
 
@@ -71,13 +71,14 @@ Logs on this workload reach 160 MB+, so the log path has its own rules:
 
 `wait_for_build` and `wait_for_queue_item` block server-side, bounded by `timeout_seconds` (default 300, max 3600). On expiry they return the current state with `timed_out: true` rather than raising, so the caller re-invokes to keep waiting — that keeps each call inside MCP client request timeouts. While they wait they call `server.report_progress()` (as does `search_build_console`, every `PROGRESS_EVERY_LINES` lines), which relays MCP progress notifications from the worker thread so the client does not abort a silent call as idle; it is a no-op outside an MCP request. Claude Code still moves any call longer than ~2 min to the background — that is client policy and harmless, the result arrives as a notification. `get_build_status` is the cheap `tree=`-scoped poll primitive both are built on; prefer it over `get_build_info` when you only need result/building.
 
-Recursive/search results are deliberately stripped to `name`/`url`/`color`/`fullname` — `get_all_jobs()` returns deeply nested structures that otherwise blow up the response (commit `fbd2530`).
+Recursive/search results are deliberately stripped to `name`/`url`/`color`/`fullname` — `get_all_jobs()` returns deeply nested structures that otherwise blow up the response.
 
-### Jenkins HTTP quirks (learned the hard way — see git log)
+### Jenkins HTTP quirks (learned the hard way)
 
-- Pass an unprepared `requests.Request` to `client.jenkins_request()`, never a `PreparedRequest`. python-jenkins calls `.prepare()` itself and expects a `cookies` attribute; a manually built `PreparedRequest` breaks auth (commits `16ca611`, `2a918f2`).
-- Build URLs via `pagination.job_url()` / `pagination.build_url()`. They mirror python-jenkins' own `_get_job_folder` + `_get_encoded_params` encoding, so a multibranch job name that already contains `%2F` becomes `%252F` — which is what Jenkins actually expects (commit `1862f1d`). `pagination.build_job_url_path()` does the equivalent for folder paths in `list_jobs`.
-- Recursive job listing always searches all folder depths; a `folder_depth` parameter was tried and removed (commits `c0cda91`, `0b83a37`).
+- Pass an unprepared `requests.Request` to `client.jenkins_request()`, never a `PreparedRequest`. python-jenkins calls `.prepare()` itself and expects a `cookies` attribute; a manually built `PreparedRequest` breaks auth.
+- Build URLs via `pagination.job_url()` / `pagination.build_url()`. They mirror python-jenkins' own `_get_job_folder` + `_get_encoded_params` encoding, so a multibranch job name that already contains `%2F` becomes `%252F` — which is what Jenkins actually expects. `pagination.build_job_url_path()` does the equivalent for folder paths in `list_jobs`.
+- POST `/build` on a multibranch project starts a branch scan and answers 302 to the folder's HTML page. Behind an auth proxy that page can answer 401 with valid credentials, so `build_job` detects the project (`_class` in the same `tree=` request as the parameter check) and sends the POST with a response hook that drops `Location`, so `requests` never follows it. `stop_build`'s 401 below may be the same redirect — unverified.
+- Recursive job listing always searches all folder depths; a `folder_depth` parameter was tried and removed.
 - `python-jenkins`' `build_job_url` routes to `/build` whenever `parameters` is falsy, and Jenkins answers **400** for a parameterized job. `build_job` works around it by checking `get_job_info` for a `ParametersDefinitionProperty` and calling `buildWithParameters` (plus a 400 retry as backstop).
 - `stop_build`'s 401 on some instances is **server-side** — it reproduces with raw `curl`, and python-jenkins does attach a CSRF crumb. The `/stop` → `/term` → `/kill` escalation is best-effort; don't claim it fixes the 401.
 

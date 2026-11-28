@@ -14,6 +14,26 @@ Or with `uvx`:
 uvx mcp-jenkins-client
 ```
 
+### From source
+
+Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+
+```bash
+git clone <repo-url> mcp-jenkins-client
+cd mcp-jenkins-client
+uv sync                       # creates .venv and installs the server
+uv run mcp-jenkins-client     # starts the server on stdio (needs the variables below)
+```
+
+To work on it, install the test dependencies and run the suite:
+
+```bash
+uv sync --extra dev
+uv run pytest
+```
+
+Without uv: `python -m venv .venv && .venv/bin/pip install -e ".[dev]"`.
+
 ## Configuration
 
 Set the following environment variables:
@@ -45,10 +65,18 @@ Add to your MCP client configuration:
 }
 ```
 
+For a source checkout, point the client at it instead:
+
+```json
+"command": "uv",
+"args": ["--directory", "/path/to/mcp-jenkins-client", "run", "mcp-jenkins-client"],
+```
+
 ### Docker
 
 ```bash
-docker run -e JENKINS_URL=https://jenkins.example.com \
+docker build -t mcp-jenkins-client .
+docker run -i --rm -e JENKINS_URL=https://jenkins.example.com \
            -e JENKINS_USERNAME=your-username \
            -e JENKINS_API_TOKEN=your-api-token \
            mcp-jenkins-client
@@ -73,8 +101,8 @@ docker run -e JENKINS_URL=https://jenkins.example.com \
 - `search_jobs` — Search jobs by regex across all folder depths
 
 ### Builds (16 tools)
-- `list_builds` — List builds for a job with pagination
-- `build_job` — Trigger a build (auto-routes parameterized jobs to `buildWithParameters`)
+- `list_builds` — List builds for a job with pagination (optionally with each build's result and parameters)
+- `build_job` — Trigger a build (auto-routes parameterized jobs to `buildWithParameters`; on a multibranch project, starts a branch scan)
 - `get_build_info` — Get full build details
 - `get_build_status` — Get just result/building/duration — cheap, use for polling
 - `wait_for_build` — Block until a build finishes (bounded, default 300s)

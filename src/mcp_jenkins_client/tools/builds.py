@@ -29,19 +29,38 @@ FAILED_STATUSES = ("FAILED", "UNSTABLE", "ABORTED")
 
 
 @tool()
-def list_builds(job_name: str, offset: int = 0, limit: int = 50) -> str:
-    """List builds for a Jenkins job with pagination. Start with a small limit (10-20) and paginate as needed — long-lived jobs may have thousands of builds."""
+def list_builds(
+    job_name: str, offset: int = 0, limit: int = 50, include_parameters: bool = False
+) -> str:
+    """List builds for a Jenkins job with pagination. Start with a small limit (10-20) and paginate as needed — long-lived jobs may have thousands of builds.
+
+    include_parameters=True also returns each build's result and its build
+    parameters as {name: value} — use it to find a known-good build's settings.
+    """
     client = get_jenkins_client()
-    info = client.get_job_info(job_name)
-    all_builds = info.get("builds", [])
+    if include_parameters:
+        response = client.jenkins_request(
+            req_lib.Request(
+                "GET",
+                job_url(job_name, "api/json"),
+                params={"tree": "builds[number,url,result,actions[parameters[name,value]]]"},
+            )
+        )
+        all_builds = json.loads(response.text).get("builds", [])
+    else:
+        all_builds = client.get_job_info(job_name).get("builds", [])
     page = all_builds[offset : offset + limit]
-    items = [
-        {
-            "number": b.get("number"),
-            "url": b.get("url", ""),
-        }
-        for b in page
-    ]
+    items = []
+    for b in page:
+        item = {"number": b.get("number"), "url": b.get("url", "")}
+        if include_parameters:
+            item["result"] = b.get("result")
+            item["parameters"] = {
+                p.get("name"): p.get("value")
+                for action in b.get("actions") or []
+                for p in (action or {}).get("parameters") or []
+            }
+        items.append(item)
     return json.dumps({
         "items": items,
         "offset": offset,
@@ -51,8 +70,8 @@ def list_builds(job_name: str, offset: int = 0, limit: int = 50) -> str:
     })
 
 
-def _is_parameterized(client, job_name: str) -> bool:
-    """Whether the job declares build parameters.
+def _job_kind_info(client, job_name: str) -> dict:
+    """The job's ``_class`` and property classes — enough to pick a trigger endpoint.
 
     Tree-scoped on purpose: ``get_job_info()`` pulls the entire job object —
     including its whole builds array — to read one property, and this runs on
@@ -63,16 +82,45 @@ def _is_parameterized(client, job_name: str) -> bool:
             req_lib.Request(
                 "GET",
                 job_url(job_name, "api/json"),
-                params={"tree": "property[_class]"},
+                params={"tree": "_class,property[_class]"},
             )
         )
-        info = json.loads(response.text)
+        return json.loads(response.text)
     except Exception:
-        return False
-    for prop in info.get("property") or []:
-        if "ParametersDefinitionProperty" in str(prop.get("_class", "")):
-            return True
-    return False
+        return {}
+
+
+def _is_parameterized(info: dict) -> bool:
+    return any(
+        "ParametersDefinitionProperty" in str(prop.get("_class", ""))
+        for prop in info.get("property") or []
+    )
+
+
+def _is_multibranch(info: dict) -> bool:
+    # WorkflowMultiBranchProject, and OrganizationFolder (GitLab group, GitHub org).
+    return any(k in str(info.get("_class", "")) for k in ("MultiBranchProject", "OrganizationFolder"))
+
+
+def _do_not_follow_redirect(response, *args, **kwargs):
+    # requests follows a 3xx only when it carries a Location header.
+    response.headers.pop("Location", None)
+
+
+def _scan_multibranch(client, job_name: str) -> None:
+    """Start branch indexing. Jenkins answers 302 to the folder's HTML page.
+
+    That page is not followed: behind an auth proxy it can answer 401 even with
+    valid credentials, which turned a scan that had already started into an error.
+    """
+    client.jenkins_request(
+        req_lib.Request(
+            "POST",
+            job_url(job_name, "build"),
+            params={"delay": "0"},
+            hooks={"response": _do_not_follow_redirect},
+        )
+    )
 
 
 def _build_with_parameters(client, job_name: str, parameters: dict | None) -> int:
@@ -97,10 +145,23 @@ def build_job(job_name: str, parameters: dict | None = None) -> str:
 
     Parameterized jobs are routed to buildWithParameters automatically, including
     when no parameters are supplied (Jenkins rejects /build with 400 for those).
+
+    On a multibranch project (or organization folder) this starts a branch scan
+    instead and returns scan_triggered=true with no queue_id: branch jobs whose
+    head changed are then built. To build one branch, pass the branch job,
+    e.g. "<project>/<branch>".
     """
     client = get_jenkins_client()
+    info = {} if parameters else _job_kind_info(client, job_name)
 
-    if not parameters and _is_parameterized(client, job_name):
+    if _is_multibranch(info):
+        _scan_multibranch(client, job_name)
+        return json.dumps({
+            "scan_triggered": True,
+            "note": "branch indexing started; list_jobs on this project shows the branch jobs",
+        })
+
+    if _is_parameterized(info):
         return json.dumps({
             "queue_id": _build_with_parameters(client, job_name, None),
             "endpoint": "buildWithParameters",

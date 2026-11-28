@@ -3,6 +3,8 @@
 
 import json
 
+import requests
+
 from mcp_jenkins_client.server import tool, get_jenkins_client
 
 
@@ -23,8 +25,19 @@ def get_whoami() -> str:
 @tool()
 def get_version() -> str:
     """Get the Jenkins server version string."""
+    # Not client.get_version(): it skips auth on the first call and raises a bare
+    # KeyError when a reverse proxy strips the header.
     client = get_jenkins_client()
-    return client.get_version()
+    response = client.jenkins_request(
+        requests.Request("GET", f"{client.server.rstrip('/')}/api/json", params={"tree": "mode"})
+    )
+    version = response.headers.get("X-Jenkins")
+    if not version:
+        raise RuntimeError(
+            "Jenkins sent no X-Jenkins header, so its version is unknown "
+            "(a reverse proxy in front of Jenkins may strip it)"
+        )
+    return version
 
 
 @tool()
