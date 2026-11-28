@@ -196,7 +196,9 @@ Use search_build_console with pattern='ERROR|Traceback|FAILED' to find failures
 ```
 
 Each match reports a `byte_offset` you can pass back to
-`get_build_console_output` to read around it.
+`get_build_console_output` to read around it. If the log mixes Windows and
+Linux line endings (`offsets_exact: false`), the window may start a few bytes
+before the matched line, never after it.
 
 ## License
 

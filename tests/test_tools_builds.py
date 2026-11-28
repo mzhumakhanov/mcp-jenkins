@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import re
 from urllib.parse import urlsplit
 
 import jenkins
@@ -377,6 +378,111 @@ def test_search_build_console_handles_crlf(mock_client):
     match = result["matches"][0]
     assert match["line"] == "ERROR here"
     assert body[match["byte_offset"]:match["byte_offset"] + 5] == b"ERROR"
+
+
+# --- Jenkins log positions ---------------------------------------------------
+#
+# /logText/progressiveText sends every lone LF as CRLF, but its start= parameter
+# and X-Text-Size count bytes of the raw log. Offsets the tools hand out must be
+# raw positions, or a search hit fed to get_build_console_output lands thousands
+# of bytes late (one byte per earlier line) and paging skips text.
+
+
+def jenkins_sends(raw: bytes) -> bytes:
+    return re.sub(rb"(?<!\r)\n", b"\r\n", raw)
+
+
+def fake_progressive_text(raw: bytes):
+    """Serve progressiveText like Jenkins: normalized text, raw positions, restart past the end."""
+    def respond(req, **kwargs):
+        start = int(req.params["start"])
+        if start > len(raw):
+            start = 0
+        body = jenkins_sends(raw[start:])
+        resp = MagicMock()
+        resp.content = body
+        resp.headers = {"X-Text-Size": str(len(raw))}
+        resp.iter_content.side_effect = lambda chunk_size=None: (
+            body[i : i + 5] for i in range(0, len(body), 5)
+        )
+        return resp
+    return respond
+
+
+def _read_all_pages(raw: bytes, limit: int) -> list[bytes]:
+    pages, offset = [], 0
+    for _ in range(1000):
+        page = json.loads(get_build_console_output(
+            job_name="my-job", build_number=1, offset=offset, limit=limit))
+        pages.append(page["output"].encode())
+        if not page["has_more"]:
+            return pages
+        offset = page["next_offset"]
+    raise AssertionError("paging never finished")
+
+
+LF_LOG = b"Started by user\nfetching sources\nbuilding\nERROR: link failed\nFinished: FAILURE\n"
+MIXED_LOG = b"Started\r\ngit progress\r\nbuilding\nERROR: link failed\nFinished: FAILURE\n"
+
+
+def test_search_byte_offset_is_a_jenkins_log_position(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
+    result = json.loads(search_build_console(
+        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))
+    assert result["matches"][0]["byte_offset"] == LF_LOG.index(b"ERROR")
+    assert result["offsets_exact"] is True
+
+
+def test_search_hit_reads_back_at_the_matched_line(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
+    hit = json.loads(search_build_console(
+        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))["matches"][0]
+    window = json.loads(get_build_console_output(
+        job_name="my-job", build_number=1, offset=hit["byte_offset"], limit=200))
+    assert window["output"].startswith(hit["line"])
+
+
+def test_search_offset_errs_early_when_line_endings_mix(mock_client):
+    """A raw CRLF and a converted LF look the same, so never point past the line."""
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(MIXED_LOG)
+    result = json.loads(search_build_console(
+        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))
+    true_offset = MIXED_LOG.index(b"ERROR")
+    raw_crlf_lines = MIXED_LOG.count(b"\r\n")
+    assert true_offset - raw_crlf_lines <= result["matches"][0]["byte_offset"] <= true_offset
+    assert result["offsets_exact"] is False
+
+
+def test_console_pages_join_back_into_the_whole_log(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
+    pages = _read_all_pages(LF_LOG, limit=7)  # small pages split CRLF pairs too
+    assert b"".join(pages) == jenkins_sends(LF_LOG)
+
+
+def test_console_pages_never_skip_text_when_line_endings_mix(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(MIXED_LOG)
+    full = jenkins_sends(MIXED_LOG)
+    covered = 0
+    for page in _read_all_pages(MIXED_LOG, limit=7):
+        start = full.find(page, max(0, covered - len(page)))
+        assert 0 <= start <= covered, f"text skipped before {page!r}"
+        covered = max(covered, start + len(page))
+    assert covered == len(full)
+
+
+def test_console_offset_past_the_end_returns_nothing(mock_client):
+    """Jenkins restarts from byte 0 when start is past the end; don't return the log head."""
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
+    page = json.loads(get_build_console_output(
+        job_name="my-job", build_number=1, offset=len(LF_LOG) + 50))
+    assert page["output"] == ""
+    assert page["has_more"] is False
 
 
 def test_search_build_console_case_sensitive(mock_client):

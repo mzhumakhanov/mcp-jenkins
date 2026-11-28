@@ -99,8 +99,8 @@ def test_iter_console_lines_tracks_exact_byte_offsets(mock_client):
     mock_client.jenkins_request.return_value = resp
 
     lines = list(iter_console_lines("my-job", 1))
-    assert [t for _, _, t in lines] == ["alpha", "beta", "gamma"]
-    for _, offset, text in lines:
+    assert [t for _, _, t, _ in lines] == ["alpha", "beta", "gamma"]
+    for _, offset, text, _ in lines:
         assert body[offset : offset + len(text)] == text.encode()
 
 
@@ -112,7 +112,7 @@ def test_iter_console_lines_yields_trailing_unterminated_line(mock_client):
     mock_client.jenkins_request.return_value = resp
 
     lines = list(iter_console_lines("my-job", 1))
-    assert [t for _, _, t in lines] == ["first", "no trailing newline"]
+    assert [t for _, _, t, _ in lines] == ["first", "no trailing newline"]
 
 
 def test_iter_console_lines_bounds_memory_on_newlineless_log(mock_client):
@@ -127,8 +127,8 @@ def test_iter_console_lines_bounds_memory_on_newlineless_log(mock_client):
 
     lines = list(iter_console_lines("my-job", 1))
     assert len(lines) > 1, "a 200KB newline-less log must be split, not buffered whole"
-    assert all(len(t) <= 65536 for _, _, t in lines)
-    assert sum(len(t) for _, _, t in lines) == 200_000
+    assert all(len(t) <= 65536 for _, _, t, _ in lines)
+    assert sum(len(t) for _, _, t, _ in lines) == 200_000
 
 
 def test_build_job_url_path_simple():

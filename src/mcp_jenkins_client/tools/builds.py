@@ -15,6 +15,8 @@ from mcp_jenkins_client.pagination import (
     fetch_console_chunk,
     iter_console_lines,
     job_url,
+    log_positions_exact,
+    to_log_position,
 )
 
 # A single tool result larger than this reliably blows the MCP client's token
@@ -266,8 +268,23 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
     limit = min(requested, CONSOLE_MAX_BYTES)
 
     data, total_size, _ = fetch_console_chunk(job_name, build_number, offset)
+    if offset > total_size:
+        # Jenkins restarts from byte 0 when start is past the end; don't hand back the log head.
+        return json.dumps({
+            "output": "",
+            "offset": offset,
+            "next_offset": total_size,
+            "total_size": total_size,
+            "has_more": False,
+            "note": "offset is past the end of the log",
+        })
     window = data[:limit]
-    next_offset = offset + len(window)
+    if len(window) < len(data) and window.endswith(b"\r") and data[len(window)] == ord("\n"):
+        # Keep a CRLF pair on one page; the CR may be one Jenkins added.
+        window = window[:-1] if len(window) > 1 else data[:2]
+    # offset/next_offset are raw log positions; the text Jenkins sends is longer.
+    next_offset = offset + to_log_position(
+        len(window), window.count(b"\r\n"), len(data), total_size - offset)
 
     result = {
         "output": window.decode("utf-8", "replace"),
@@ -298,7 +315,9 @@ def search_build_console(
     Streams the log server-side, so this works on multi-hundred-MB logs that are
     impractical to page through with get_build_console_output. Each match reports
     its line number and byte offset — feed that offset back to
-    get_build_console_output to read around it.
+    get_build_console_output to read around it. Offsets are exact when
+    offsets_exact is true; when false (the log mixes Windows and Linux line
+    endings) an offset may sit a few bytes before its line, never after it.
 
     Scans the whole log once even after max_matches is reached, so total_matches
     is an exact count; on a very large log expect one full read. Prefer
@@ -323,8 +342,11 @@ def search_build_console(
     total_matches = 0
     used_chars = 0
     lines_scanned = 0
+    stats: dict = {}
 
-    for lineno, byte_offset, line in iter_console_lines(job_name, build_number):
+    for lineno, sent_offset, line, crlf_before in iter_console_lines(
+        job_name, build_number, stats=stats
+    ):
         lines_scanned = lineno
         if lineno % PROGRESS_EVERY_LINES == 0:
             report_progress(lineno, None, f"scanned {lineno} lines, {total_matches} matches")
@@ -341,7 +363,7 @@ def search_build_console(
             if len(matches) < max_matches and used_chars < SEARCH_CHAR_BUDGET:
                 entry = {
                     "line_number": lineno,
-                    "byte_offset": byte_offset,
+                    "byte_offset": (sent_offset, crlf_before),  # resolved after the scan
                     "line": clipped,
                     "before": list(before),
                     "after": [],
@@ -353,8 +375,16 @@ def search_build_console(
 
         before.append(clipped)
 
+    # Raw log positions need the totals, known only once the whole log is read.
+    for entry in matches:
+        sent_offset, crlf_before = entry["byte_offset"]
+        entry["byte_offset"] = to_log_position(
+            sent_offset, crlf_before, stats["sent_total"], stats["raw_total"])
+
     return json.dumps({
         "matches": matches,
+        "offsets_exact": log_positions_exact(
+            stats["sent_total"], stats["raw_total"], stats["crlf_total"]),
         "returned": len(matches),
         "total_matches": total_matches,
         "truncated": total_matches > len(matches),

@@ -154,14 +154,18 @@ def main():
         matches = found.get("matches") or []
         assert matches, "no matches to round-trip (try a different --pattern)"
         m = matches[0]
+        exact = found.get("offsets_exact", True)
+        slack = 0 if exact else 256  # mixed line endings: may land a few bytes early, never late
         chunk = json.loads(builds.get_build_console_output(
-            job, build_no, offset=m["byte_offset"], limit=len(m["line"]) + 50))
-        head = chunk["output"][:len(m["line"])]
-        assert head == m["line"], (
-            f"byte_offset {m['byte_offset']} did not land on the matched line\n"
-            f"          expected {m['line'][:60]!r}\n          got      {head[:60]!r}"
+            job, build_no, offset=m["byte_offset"], limit=len(m["line"]) + slack + 50))
+        at = chunk["output"].find(m["line"])
+        assert 0 <= at <= slack, (
+            f"byte_offset {m['byte_offset']} did not land on the matched line "
+            f"(offsets_exact={exact})\n"
+            f"          expected {m['line'][:60]!r}\n          got      {chunk['output'][:60]!r}"
         )
-        return f"offset {m['byte_offset']:,} lands exactly on the matched line"
+        how = "exactly on" if at == 0 else f"{at} bytes before"
+        return f"offset {m['byte_offset']:,} lands {how} the matched line (offsets_exact={exact})"
 
     check("search byte_offset round-trips", _roundtrip)
 
@@ -201,7 +205,9 @@ def main():
 
     def _params():
         from mcp_jenkins_client.server import get_jenkins_client
-        return f"parameterized={builds._is_parameterized(get_jenkins_client(), job)}"
+        info = builds._job_kind_info(get_jenkins_client(), job)
+        return (f"parameterized={builds._is_parameterized(info)} "
+                f"multibranch={builds._is_multibranch(info)}")
 
     check("build_job parameterization probe", _params)
 
