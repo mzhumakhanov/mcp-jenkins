@@ -4,19 +4,7 @@ An open-source [MCP](https://modelcontextprotocol.io/) server that exposes Jenki
 
 ## Installation
 
-```bash
-pip install mcp-jenkins-client
-```
-
-Or with `uvx`:
-
-```bash
-uvx mcp-jenkins-client
-```
-
-### From source
-
-Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
+Install from source. Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 git clone <repo-url> mcp-jenkins-client
@@ -47,14 +35,14 @@ Set the following environment variables:
 
 ### Claude Desktop / Claude Code
 
-Add to your MCP client configuration:
+Add to your MCP client configuration, with the path to your checkout:
 
 ```json
 {
   "mcpServers": {
     "jenkins": {
-      "command": "uvx",
-      "args": ["mcp-jenkins-client"],
+      "command": "uv",
+      "args": ["--directory", "/path/to/mcp-jenkins-client", "run", "mcp-jenkins-client"],
       "env": {
         "JENKINS_URL": "https://jenkins.example.com",
         "JENKINS_USERNAME": "your-username",
@@ -63,13 +51,6 @@ Add to your MCP client configuration:
     }
   }
 }
-```
-
-For a source checkout, point the client at it instead:
-
-```json
-"command": "uv",
-"args": ["--directory", "/path/to/mcp-jenkins-client", "run", "mcp-jenkins-client"],
 ```
 
 ### Docker
