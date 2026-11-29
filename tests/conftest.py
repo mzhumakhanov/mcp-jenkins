@@ -18,6 +18,7 @@ def mock_client(monkeypatch):
 def isolated_cache(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr("mcp_jenkins_client.log_text._cache_off", False)  # a test may turn it off
 
 
 @pytest.fixture

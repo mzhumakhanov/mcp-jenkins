@@ -9,15 +9,22 @@ so a reader never sees a half-written copy.
 
 Within a process a build has at most one download at a time, a background thread
 that every reader of that build follows.
+
+The cache only makes reads faster: when it is off (``JENKINS_LOG_CACHE_MB=0`` or a
+cache error) readers stream from Jenkins instead. After each save, copies unread for
+``COPY_DAYS`` and stale temp files go, then the least recently read copies until the
+rest fit the cap.
 """
 
 import hashlib
 import json
 import os
 import secrets
+import sys
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from pathlib import Path
 
 import requests
@@ -29,11 +36,16 @@ from mcp_jenkins_client.server import get_jenkins_client, report_progress
 HEADER_BYTES = 256
 READ_BYTES = 1024 * 1024  # local reads
 DOWNLOAD_BYTES = 64 * 1024  # iter_content chunk size
+COPY_DAYS = 7  # copies unread this long are deleted
+TMP_HOURS = 1  # temp files untouched this long are a dead process's leftovers
 
 # Guards _downloads. In this process a copy file changes only under it, so a reader
 # that opens a copy under it sees the copy its download started from.
 _lock = threading.Lock()
 _downloads: dict[Path, "_Download"] = {}
+# Set once, by a cache error; a lone bool needs no lock. A reader racing the switch
+# may still start one cached download, which fails or works like any other.
+_cache_off = False
 
 
 def build_key(job_name: str, build_number: int, timestamp: int) -> str:
@@ -42,14 +54,58 @@ def build_key(job_name: str, build_number: int, timestamp: int) -> str:
     return hashlib.sha256(f"{server}\n{job_name}\n{build_number}\n{timestamp}".encode()).hexdigest()
 
 
+def _turn_cache_off(error: Exception) -> None:
+    """For the rest of the process; stdout is the MCP channel, so this goes to stderr."""
+    global _cache_off
+    _cache_off = True
+    print(f"mcp-jenkins-client: log cache off: {error}", file=sys.stderr)
+
+
 def cache_dir() -> Path | None:
-    """The copies' directory (created), or ``None`` when the cache is off."""
-    if Settings().jenkins_log_cache_mb == 0:
+    """The copies' directory, created and private to this user, or ``None`` when the
+    cache is off. A directory owned by someone else turns it off (POSIX only)."""
+    if _cache_off or Settings().jenkins_log_cache_mb == 0:
         return None
-    base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
-    path = Path(base) / "mcp-jenkins-client" / "logs"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    try:
+        base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
+        path = Path(base) / "mcp-jenkins-client" / "logs"
+        path.mkdir(parents=True, exist_ok=True)
+        if hasattr(os, "getuid") and path.stat().st_uid != os.getuid():
+            raise PermissionError(f"{path} is owned by another user")
+        path.chmod(0o700)
+        return path
+    except Exception as exc:
+        _turn_cache_off(exc)
+        return None
+
+
+def _remove(path: Path) -> bool:
+    """Best effort: on Windows a file open elsewhere cannot be removed; eviction retries."""
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def evict(directory: Path, cap_bytes: int, now: float | None = None) -> None:
+    """Deletes expired copies and stale temp files, then the oldest copies past the cap."""
+    now = time.time() if now is None else now
+    copies = []
+    for pattern, max_age in (("*.log", COPY_DAYS * 86400), ("*.tmp-*", TMP_HOURS * 3600)):
+        for path in directory.glob(pattern):
+            with suppress(OSError):  # gone meanwhile
+                st = path.stat()
+                if now - st.st_mtime > max_age:
+                    _remove(path)
+                elif pattern == "*.log":
+                    copies.append((st.st_mtime, st.st_size, path))
+    total = sum(size for _, size, _ in copies)
+    for _, size, path in sorted(copies):
+        if total <= cap_bytes:
+            break
+        if _remove(path):
+            total -= size
 
 
 def _header(raw: int, finished: bool) -> bytes:
@@ -125,14 +181,28 @@ class _Download:
         self._url, self._path = url, path
         self._copy, header, self._copy_size = _open_copy(path)
         self._raw = header["raw"] if header else 0
+        self.tmp = None
         name = f"{path.stem}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
         try:
             self.tmp = open(path.with_name(name), "xb")
+            threading.Thread(target=self._run, daemon=True).start()
         except BaseException:
-            if self._copy is not None:
-                self._copy.close()
+            self._close()
+            if self.tmp is not None:
+                _remove(Path(self.tmp.name))
             raise
-        threading.Thread(target=self._run, daemon=True).start()
+
+    def _close(self) -> None:
+        for fh in (self.tmp, self._copy):
+            if fh is not None:
+                fh.close()
+
+    def _write(self, data: bytes) -> None:
+        try:
+            _write_chunk(self.tmp, data)
+        except OSError as exc:  # e.g. a full disk: the retried call reads uncached
+            _turn_cache_off(exc)
+            raise RuntimeError("log cache write failed; retry") from exc
 
     def _publish(self, published: int, copy_len: int) -> None:
         with self.cond:
@@ -154,47 +224,49 @@ class _Download:
         """Download to the end of the response and save; whether the log is complete."""
         saved = None  # text length of a temp file that became a whole copy
         try:
+            cap = Settings().jenkins_log_cache_mb * 1024 * 1024
             request = requests.Request("GET", self._url, params={"start": self._raw})
             with closing(get_jenkins_client().jenkins_request(request, stream=True)) as response:
                 size = int(response.headers["X-Text-Size"])
                 copy_len = self._copy_size
                 if size < self._raw:  # the log was replaced; Jenkins answered from byte 0
                     with _lock:
-                        self._path.unlink(missing_ok=True)
+                        _remove(self._path)
                     self._copy.close()
                     self._copy, copy_len = None, 0
                 self.tmp.seek(HEADER_BYTES + copy_len)
                 end = copy_len
                 self._publish(end, copy_len)
                 for chunk in response.iter_content(DOWNLOAD_BYTES):
-                    _write_chunk(self.tmp, chunk)
+                    self._write(chunk)
                     end += len(chunk)
                     self._publish(end, copy_len)
                 framed, finished = _framing(response.headers)
-            if framed and (end > copy_len or finished):  # an empty poll changes nothing
+            # An empty poll changes nothing; a copy over the cap on its own is not kept.
+            if framed and (end > copy_len or finished) and HEADER_BYTES + end <= cap:
                 self.tmp.seek(HEADER_BYTES)
                 if self._copy is not None:
                     self._copy.seek(HEADER_BYTES)
                     for piece in iter(lambda: self._copy.read(READ_BYTES), b""):
-                        _write_chunk(self.tmp, piece)
+                        self._write(piece)
                 self.tmp.seek(0)
-                _write_chunk(self.tmp, _header(size, finished))
+                self._write(_header(size, finished))
                 saved = end
             return finished
         finally:
             with _lock:  # leave the registry as the copy changes: later readers see the result
                 del _downloads[self._path]
-                self.tmp.close()
-                if self._copy is not None:
-                    self._copy.close()
+                self._close()
                 if saved is not None:
                     try:
                         on_disk = self._path.stat().st_size
                     except FileNotFoundError:
                         on_disk = 0
                     if on_disk <= HEADER_BYTES + saved:  # else another process got further
-                        os.replace(self.tmp.name, self._path)
-                Path(self.tmp.name).unlink(missing_ok=True)
+                        with suppress(OSError):  # Windows: the copy is open in another process
+                            os.replace(self.tmp.name, self._path)
+                    evict(self._path.parent, cap)
+                _remove(Path(self.tmp.name))
 
 
 class LogReader:
@@ -272,6 +344,8 @@ class LogReader:
         """Text ``[pos, end)``: below ``copy_len`` from the copy, the rest from the temp file."""
         while pos < end:
             fh, stop = (self._copy, copy_len) if pos < copy_len else (self._text, end)
+            if fh is None:  # another process removed the copy after the download opened it
+                raise RuntimeError("log cache copy was removed; retry")
             fh.seek(HEADER_BYTES + pos)
             piece = fh.read(min(READ_BYTES, stop - pos))
             if not piece:

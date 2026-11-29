@@ -11,7 +11,9 @@ import pytest
 import requests
 
 from mcp_jenkins_client import log_text
-from mcp_jenkins_client.log_text import HEADER_BYTES, build_key, cache_dir, log_chunks
+from mcp_jenkins_client.log_text import HEADER_BYTES, cache_dir, log_chunks
+
+from log_helpers import copy_path, read
 
 LINES = b"".join(b"line %03d\n" % i for i in range(100))  # sent as 100 lines of 10 bytes
 
@@ -38,15 +40,6 @@ def take(reader, n):
         if len(text) >= n:
             break
     return text
-
-
-def read(start=0):
-    with log_chunks("my-job", 1, start) as reader:
-        return b"".join(reader)
-
-
-def copy_path(fake):
-    return cache_dir() / f"{build_key('my-job', 1, fake.timestamp)}.log"
 
 
 def test_readers_answer_as_their_text_arrives(fake):

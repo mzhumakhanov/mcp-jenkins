@@ -10,16 +10,9 @@ import pytest
 import requests
 
 from mcp_jenkins_client import log_text
-from mcp_jenkins_client.log_text import HEADER_BYTES, build_key, cache_dir, log_chunks
+from mcp_jenkins_client.log_text import HEADER_BYTES, cache_dir, log_chunks
 
-
-def read(start=0):
-    with log_chunks("my-job", 1, start) as reader:
-        return b"".join(reader)
-
-
-def copy_path(fake):
-    return cache_dir() / f"{build_key('my-job', 1, fake.timestamp)}.log"
+from log_helpers import copy_path, read
 
 
 def header(path):
@@ -105,9 +98,10 @@ def test_failed_seed_leaves_no_temp_file(fake, monkeypatch):
         write(fh, data)
 
     monkeypatch.setattr(log_text, "_write_chunk", disk_full_on_seed)
-    with pytest.raises(OSError):
+    directory = cache_dir()
+    with pytest.raises(RuntimeError, match="log cache write failed"):
         read()
-    assert list(cache_dir().glob("*.tmp-*")) == []
+    assert list(directory.glob("*.tmp-*")) == []
 
 
 def test_broken_stream_closes_the_response_and_leaves_no_temp_file(fake):
@@ -128,10 +122,11 @@ def test_length_framed_response_is_saved(fake):
 def test_start_inside_the_downloaded_part_of_a_resume(fake):
     fake.running, fake.raw = True, b"a\nb\n"
     read()
-    fake.raw += b"c\nd\n"
+    fake.raw += b"c\n"
     assert read(start=7) == fake.sends(fake.raw)[7:]  # the copy holds 6 bytes
+    fake.raw += b"d\n"
     assert read(start=3) == fake.sends(fake.raw)[3:]  # straddles copy and download
-    assert fake.starts == [0, 4, 8]
+    assert fake.starts == [0, 4, 6]
 
 
 def test_poll_with_nothing_new_keeps_the_copy(fake):
