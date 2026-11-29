@@ -95,6 +95,18 @@ def test_from_offset_pages_every_match_exactly_once(fake):
     assert offsets == [text.index(b"error %d\r" % i) for i in sorted(hits)]
 
 
+def test_running_build_pages_from_its_unfinished_last_line(fake):
+    """The line may still complete into a match, so the next page must re-scan it."""
+    fake.running, fake.raw = True, b"ok 1\nok 2\nbuilding: ER"
+    first = find("error")
+    assert (first["matches"], first["scanned_all"]) == ([], True)
+    assert first["next_offset"] == fake.sends(fake.raw).index(b"building")
+    fake.raw += b"ROR: link failed\n"
+    second = find("error", from_offset=first["next_offset"])
+    assert [(m["line_number"], m["line"]) for m in second["matches"]] == [
+        (3, "building: ERROR: link failed")]
+
+
 def test_absolute_line_numbers_from_an_offset(fake):
     fake.raw = b"".join(b"line %d\n" % i for i in range(1, 11)).replace(b"line 8", b"ERROR 8")
     result = find("error", from_offset=fake.sends(fake.raw).index(b"ERROR 8"))

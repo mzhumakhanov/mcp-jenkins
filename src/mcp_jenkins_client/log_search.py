@@ -34,7 +34,9 @@ def search(
 
     The log is always read from 0, so line numbers are absolute and context before
     ``from_offset`` is there. Stops once ``max_matches`` matches and their context are
-    collected, unless ``count_all``. ``next_offset`` is where the next page starts.
+    collected, unless ``count_all``. ``next_offset`` is where the next page starts: the
+    line after the last returned match, else the end of the text, or on a running build
+    the start of its unfinished last line.
     """
     regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)  # before any request
     context_lines = max(0, min(int(context_lines), 20))
@@ -46,16 +48,25 @@ def search(
     pending: list[dict] = []  # matches still collecting their after context
     total = used = lines = 0
     next_offset = None  # start of the line after the last returned match, once read
+    last = None  # offset of the last line read
+    tail = b"\n"  # last byte of the text
     scanned_all = True
     with log_chunks(job_name, build_number, 0, timestamp) as reader:
-        for number, offset, text in iter_lines(reader):
+
+        def chunks():
+            nonlocal tail
+            for chunk in reader:
+                tail = chunk[-1:] or tail
+                yield chunk
+
+        for number, offset, text in iter_lines(chunks()):
             if matches and next_offset is None:
                 next_offset = offset
             full = len(matches) >= max_matches or used >= SEARCH_CHAR_BUDGET
             if full and not pending and not count_all:
                 scanned_all = False
                 break
-            lines = number
+            lines, last = number, offset
             if number % PROGRESS_EVERY_LINES == 0:
                 report_progress(offset, None, f"scanned {number:,} lines, {total} matches")
             clipped = text[:MAX_LINE_CHARS]
@@ -74,14 +85,19 @@ def search(
                     if context_lines:
                         pending.append(entry)
             before.append(clipped)
-        length = reader.length
+        length, finished = reader.length, reader.finished
+    if next_offset is None:
+        # A running build's unfinished last line may still complete into a match. (For a
+        # line over MAX_LINE_BYTES, `last` is its last piece: the earlier ones are final.)
+        unfinished = not finished and tail != b"\n" and last is not None
+        next_offset = last if unfinished else length
     return {
         "matches": matches,
         "returned": len(matches),
         "total_matches": total,
         "truncated": total > len(matches),
         "scanned_all": scanned_all,
-        "next_offset": length if next_offset is None else next_offset,
+        "next_offset": next_offset,
         "lines_scanned": lines,
         "pattern": pattern,
     }

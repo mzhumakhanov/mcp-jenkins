@@ -13,7 +13,7 @@ Real-world usage is overwhelmingly one workflow: **trigger a build → wait for 
 A `.venv/` is already present in the repo root.
 
 ```bash
-.venv/bin/python -m pytest                              # all tests (190)
+.venv/bin/python -m pytest                              # all tests (191)
 .venv/bin/python -m pytest tests/test_tools_jobs.py     # one file
 .venv/bin/python -m pytest -k test_search_jobs_regex    # one test
 .venv/bin/pip install -e ".[dev]"                       # editable install + pytest
