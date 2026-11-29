@@ -61,6 +61,16 @@ def _turn_cache_off(error: Exception) -> None:
     print(f"mcp-jenkins-client: log cache off: {error}", file=sys.stderr)
 
 
+@contextmanager
+def _cache_write() -> Iterator[None]:
+    """A cache write; failing (e.g. a full disk) turns the cache off, so a retry streams."""
+    try:
+        yield
+    except OSError as exc:
+        _turn_cache_off(exc)
+        raise RuntimeError("log cache write failed; retry") from exc
+
+
 def cache_dir() -> Path | None:
     """The copies' directory, created and private to this user, or ``None`` when the
     cache is off. A directory owned by someone else turns it off (POSIX only)."""
@@ -120,16 +130,22 @@ def _write_chunk(fh, data: bytes) -> None:
 
 
 def _open_copy(path: Path):
-    """The copy's open file, header and text length; ``(None, None, 0)`` without one."""
+    """The copy's open file, header and text length; ``(None, None, 0)`` without one.
+
+    An empty file is no copy: a replaced copy that could not be removed."""
     try:
         fh = open(path, "rb")
     except FileNotFoundError:
         return None, None, 0
     try:
-        header = json.loads(fh.read(HEADER_BYTES))
+        data = fh.read(HEADER_BYTES)
+        header = json.loads(data) if data else None
     except BaseException:
         fh.close()
         raise
+    if header is None:
+        fh.close()
+        return None, None, 0
     return fh, header, os.fstat(fh.fileno()).st_size - HEADER_BYTES
 
 
@@ -184,7 +200,8 @@ class _Download:
         self.tmp = None
         name = f"{path.stem}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
         try:
-            self.tmp = open(path.with_name(name), "xb")
+            with _cache_write():
+                self.tmp = open(path.with_name(name), "xb")
             threading.Thread(target=self._run, daemon=True).start()
         except BaseException:
             self._close()
@@ -198,11 +215,8 @@ class _Download:
                 fh.close()
 
     def _write(self, data: bytes) -> None:
-        try:
+        with _cache_write():
             _write_chunk(self.tmp, data)
-        except OSError as exc:  # e.g. a full disk: the retried call reads uncached
-            _turn_cache_off(exc)
-            raise RuntimeError("log cache write failed; retry") from exc
 
     def _publish(self, published: int, copy_len: int) -> None:
         with self.cond:
@@ -231,7 +245,9 @@ class _Download:
                 copy_len = self._copy_size
                 if size < self._raw:  # the log was replaced; Jenkins answered from byte 0
                     with _lock:
-                        _remove(self._path)
+                        if not _remove(self._path):  # Windows: open elsewhere
+                            with _cache_write():
+                                open(self._path, "wb").close()  # emptied: never trusted
                     self._copy.close()
                     self._copy, copy_len = None, 0
                 self.tmp.seek(HEADER_BYTES + copy_len)

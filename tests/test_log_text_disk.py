@@ -104,12 +104,30 @@ def test_failed_unlink_does_not_fail_the_reader(fake, monkeypatch):
     fake.running, fake.raw = True, b"0123456\n8\n"
     read()
 
-    def file_open_elsewhere(path, missing_ok=False):  # Windows: open in another process
+    def file_open_elsewhere(*args, **kwargs):  # Windows: open in another process
         raise PermissionError(13, "Access is denied")
 
     monkeypatch.setattr(Path, "unlink", file_open_elsewhere)
-    fake.raw = b"new\n"  # replaced: the old copy is removed
-    assert read() == fake.sends(b"new\n")
+    monkeypatch.setattr(os, "replace", file_open_elsewhere)
+    fake.raw = b"new\n"  # replaced: the old copy cannot be removed
+    assert read() == fake.sends(fake.raw)
+    fake.raw += b"abcdefghij\n"  # past the old copy's length: its text is never served
+    assert read() == fake.sends(fake.raw)
+
+
+def test_failed_temp_file_creation_fails_once_then_reads_uncached(fake, monkeypatch):
+    def quota_exceeded_on_create(file, mode="r", *args, **kwargs):
+        if "x" in mode:
+            raise OSError(122, "Disk quota exceeded")
+        return open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(log_text, "open", quota_exceeded_on_create, raising=False)
+    fake.raw = b"a\nb\n"
+    directory = cache_dir()
+    with pytest.raises(RuntimeError, match="log cache write failed"):
+        read()
+    assert read() == fake.sends(fake.raw)
+    assert list(directory.iterdir()) == []
 
 
 def test_write_failure_fails_readers_once_then_reads_uncached(fake, monkeypatch, capsys):
