@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
+# SPDX-License-Identifier: MIT
+
+import json
+import os
+
+import jenkins
+import pytest
+
+from mcp_jenkins_client.log_text import HEADER_BYTES, build_key, cache_dir, log_chunks
+
+
+def read(start=0):
+    with log_chunks("my-job", 1, start) as reader:
+        return b"".join(reader)
+
+
+def copy_path(fake):
+    return cache_dir() / f"{build_key('my-job', 1, fake.timestamp)}.log"
+
+
+def header(path):
+    return json.loads(path.read_bytes()[:HEADER_BYTES])
+
+
+def key_requests(mock_client):
+    return [c for c in mock_client.jenkins_request.call_args_list if c.args[0].url.endswith("/api/json")]
+
+
+def test_first_read_downloads_and_saves_a_finished_copy(fake):
+    fake.raw = b"a\nb\n"
+    assert read() == fake.sends(fake.raw)
+    [path] = cache_dir().glob("*.log")
+    assert path == copy_path(fake)
+    assert path.read_bytes()[HEADER_BYTES:] == fake.sends(fake.raw)
+    assert header(path) == {"v": 1, "kind": "exact", "raw": 4, "margin": 0, "finished": True}
+    assert list(cache_dir().glob("*.tmp-*")) == []
+
+
+def test_finished_copy_needs_only_the_key_request(fake, mock_client):
+    fake.raw = b"a\nb\n"
+    read()
+    os.utime(copy_path(fake), (0, 0))
+    calls, keys = mock_client.jenkins_request.call_count, len(key_requests(mock_client))
+    assert read() == fake.sends(fake.raw)
+    assert copy_path(fake).stat().st_mtime > 0  # touched on read
+    assert fake.starts == [0]
+    assert mock_client.jenkins_request.call_count == calls + 1
+    assert len(key_requests(mock_client)) == keys + 1
+
+
+def test_running_build_appends_only_what_was_added(fake):
+    fake.running, fake.raw = True, b"a\nb\n"
+    assert read() == fake.sends(fake.raw)
+    assert header(copy_path(fake))["finished"] is False
+    fake.raw += b"c\n"
+    assert read() == fake.sends(b"a\nb\nc\n")
+    assert fake.starts == [0, 4]
+    assert header(copy_path(fake))["raw"] == 6
+
+
+def test_new_timestamp_never_reuses_a_copy(fake):
+    fake.raw = b"a\nb\n"
+    read()
+    fake.timestamp += 1
+    assert read() == fake.sends(fake.raw)
+    assert fake.starts == [0, 0]
+
+
+def test_shrunken_log_restarts_from_zero(fake):
+    fake.running, fake.raw = True, b"0123456\n8\n"
+    read()
+    fake.raw = b"new\n"
+    assert read() == fake.sends(b"new\n")
+    assert fake.starts == [0, 10]
+    path = copy_path(fake)
+    assert path.read_bytes()[HEADER_BYTES:] == fake.sends(b"new\n")
+    assert header(path)["raw"] == 4
+
+
+def test_longer_copy_on_disk_is_kept(fake):
+    fake.raw, fake.chunk_size = b"a\nb\n", 2
+    longer = json.dumps({"v": 1, "kind": "exact", "raw": 6, "margin": 0, "finished": True})
+    longer = longer.encode().ljust(HEADER_BYTES - 1) + b"\n" + fake.sends(b"a\nb\nc\n")
+    with log_chunks("my-job", 1) as reader:
+        chunks = iter(reader)
+        first = next(chunks)
+        copy_path(fake).write_bytes(longer)  # another process saved further meanwhile
+        assert first + b"".join(chunks) == fake.sends(fake.raw)
+    assert copy_path(fake).read_bytes() == longer
+    assert list(cache_dir().glob("*.tmp-*")) == []
+
+
+def test_unframed_response_is_not_saved(fake):
+    fake.raw, fake.framing = b"a\nb\n", "close"
+    with log_chunks("my-job", 1) as reader:
+        assert b"".join(reader) == fake.sends(fake.raw)
+        assert reader.finished is False
+    assert list(cache_dir().iterdir()) == []
+
+
+def test_deleted_build_raises_and_serves_no_copy(fake):
+    fake.raw = b"a\nb\n"
+    read()
+    fake.deleted = True
+    chunks = []
+    with pytest.raises(jenkins.NotFoundException):
+        with log_chunks("my-job", 1) as reader:
+            chunks.extend(reader)
+    assert chunks == []
+
+
+def test_reader_from_offset(fake):
+    fake.raw = b"a\nb\n"
+    assert read(start=3) == b"b\r\n"  # from the download
+    assert read(start=3) == b"b\r\n"  # from the local copy
+    assert fake.starts == [0]
+
+
+def test_length_and_finished(fake):
+    fake.raw = b"a\nb\n"
+    read()
+    with log_chunks("my-job", 1) as reader:
+        assert (reader.length, reader.finished) == (6, True)
