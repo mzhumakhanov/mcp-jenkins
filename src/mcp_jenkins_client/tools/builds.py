@@ -319,7 +319,8 @@ def search_build_console(
 
     Stops after max_matches matches (and their context) unless count_all=true, so
     total_matches is a lower bound unless scanned_all is true. For the next batch,
-    pass next_offset as from_offset: paging that way returns every match once.
+    pass next_offset as from_offset: paging that way returns every match once
+    (a running build's unfinished last line may repeat).
     Prefer get_failed_stage_log when you already know a pipeline stage failed.
 
     Args:

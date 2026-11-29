@@ -207,6 +207,8 @@ def test_ascii_unfinished_line_stays_exact(fake):
     assert read() == fake.sends(fake.raw)
     assert (header(fake)["kind"], header(fake)["raw"]) == ("exact", len(done))
     assert copy_text(fake) == fake.sends(done)
+    # the saved file holds only the kept text: the cut-off tail goes once readers leave
+    wait_until(lambda: copy_path(fake).stat().st_size == HEADER_BYTES + len(fake.sends(done)))
     fake.raw += b"ing module\n"
     assert read() == fake.sends(fake.raw)
     assert copy_text(fake) == fake.sends(fake.raw)

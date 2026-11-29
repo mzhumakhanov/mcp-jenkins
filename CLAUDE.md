@@ -13,7 +13,7 @@ Real-world usage is overwhelmingly one workflow: **trigger a build → wait for 
 A `.venv/` is already present in the repo root.
 
 ```bash
-.venv/bin/python -m pytest                              # all tests (191)
+.venv/bin/python -m pytest                              # all tests (240)
 .venv/bin/python -m pytest tests/test_tools_jobs.py     # one file
 .venv/bin/python -m pytest -k test_search_jobs_regex    # one test
 .venv/bin/pip install -e ".[dev]"                       # editable install + pytest
@@ -66,7 +66,7 @@ Logs on this workload reach 160 MB+, so the log path has its own rules:
 - **One rule for positions.** Every offset a tool hands out or takes (`byte_offset`, `offset`, `next_offset`, `from_offset`, `total_size`) is a byte position in the text this server returns: the text exactly as progressiveText sent it, counted from byte 0. Jenkins' raw-log positions (`start=`, `X-Text-Size`) differ — lone LF sent as CRLF, invalid bytes as U+FFFD, a non-UTF-8 build charset re-encoded — and stay inside the store. The old conversion between the two was wrong in principle and is gone (verified live: a mid-log hit landed 21,799 bytes late, pages skipped ~570 chars each).
 - **The log store** (`log_text.py`; design: `docs/superpowers/specs/2026-11-29-log-reading-design.md`). `log_chunks(job, build, start)` is the one way tools read a log: a context manager yielding a `LogReader` over the text from `start`, with `.length` (known so far) and `.finished`. Each build has an exact local copy under `$XDG_CACHE_HOME/mcp-jenkins-client/logs/`, keyed by server, job, build number and build timestamp; the key request (`api/json?tree=timestamp`) also makes a deleted build fail instead of serving its copy. A finished copy costs only the key request. Otherwise one background download per build (per process) appends to a temp file that every reader follows, and is swapped in with `os.replace` when it ends; it stops early once no reader is left. `JENKINS_LOG_CACHE_MB` caps the disk; `0`, or any cache error (full disk, foreign-owned directory), turns the cache off: later reads stream from Jenkins with the same positions (a read caught mid-download fails once, asking for a retry).
 - `log_lines.iter_lines()` splits the chunks into `(line_number, offset, text)` in linear time; a line over `MAX_LINE_BYTES` comes out in pieces that share its line number.
-- `search_build_console` (`log_search.search`) is the intended entry point for "why did this fail". It always reads from 0, so line numbers are absolute and context before `from_offset` is there, and stops once `max_matches` matches and their context are collected unless `count_all` — so `total_matches` is a lower bound unless `scanned_all`. Passing `next_offset` back as `from_offset` returns every match once; `byte_offset` feeds `get_build_console_output`.
+- `search_build_console` (`log_search.search`) is the intended entry point for "why did this fail". It always reads from 0, so line numbers are absolute and context before `from_offset` is there, and stops once `max_matches` matches and their context are collected unless `count_all` — so `total_matches` is a lower bound unless `scanned_all`. Passing `next_offset` back as `from_offset` returns every match once (a running build's unfinished last line may repeat); `byte_offset` feeds `get_build_console_output`.
 
 ### wfapi is a three-level tree
 

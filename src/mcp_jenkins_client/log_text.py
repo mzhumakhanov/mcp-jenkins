@@ -190,8 +190,7 @@ def _write_chunk(fh, data: bytes) -> None:
 def _open_copy(path: Path):
     """The copy's open file, header and text length; ``(None, None, 0)`` without one.
 
-    An empty file is no copy: a replaced copy that could not be removed. The file can
-    hold more than the text: a cut-off last line that readers still read when saved."""
+    An empty file is no copy: a replaced copy that could not be removed."""
     try:
         fh = open(path, "rb")
     except FileNotFoundError:
@@ -259,6 +258,7 @@ class _Download:
         self._url, self._path = url, path
         self._copy, self._header, self._copy_size = _open_copy(path)
         self._broken: Exception | None = None  # the stream's error, raised once saved
+        self._saved: int | None = None  # text length of the copy this download swapped in
         self.tmp = None
         name = f"{path.stem}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
         try:
@@ -295,6 +295,23 @@ class _Download:
             with self.cond:
                 self.done, self.error, self.finished = True, error, finished
                 self.cond.notify_all()
+            self._trim()
+
+    def _trim(self) -> None:
+        """Drop the cut-off tail from the saved copy, once no reader follows the temp
+        file anymore: followers read the published tail from it, so it cannot go while
+        they are still reading. The open fd refers to the swapped-in copy; if another
+        process replaced it meanwhile, to an unlinked file, and the cut harms no one."""
+        try:
+            if self._saved is not None:
+                with self.cond:
+                    self.cond.wait_for(lambda: self.readers == 0, timeout=5)
+                    drained = self.readers == 0
+                if drained:
+                    with suppress(OSError):
+                        os.ftruncate(self.tmp.fileno(), HEADER_BYTES + self._saved)
+        finally:
+            self.tmp.close()
 
     def _get(self, responses: ExitStack, start: int) -> Iterator[bytes]:
         """Closes the previous response and requests the log from raw ``start``: its
@@ -348,10 +365,9 @@ class _Download:
         chunks = self._get(responses, start)
         if self._got.start == start:
             self._publish(copy_len, copy_len)
-            # Holds the copy's end. The margin covers the text the copy's last download
-            # counted; the overlap can start up to OVERLAP before that download did, and
-            # there a raw byte is at most 3 bytes as sent (U+FFFD).
-            window = header["margin"] + 3 * OVERLAP
+            # Holds the copy's end: at most margin + OVERLAP raw bytes from this
+            # request's start, each at most 3 bytes as sent (U+FFFD).
+            window = 3 * (header["margin"] + OVERLAP)
             head = _take(chunks, window)
             if self.stopped or self._broken is not None:  # a part of the window proves nothing
                 return None
@@ -437,7 +453,9 @@ class _Download:
         finally:
             with _lock:  # leave the registry as the copy changes: later readers see the result
                 del _downloads[self._path]
-                self._close()
+                if self._copy is not None:
+                    self._copy.close()
+                    self._copy = None
                 if saved is not None:
                     try:
                         on_disk = self._path.stat().st_size
@@ -446,6 +464,7 @@ class _Download:
                     if on_disk <= HEADER_BYTES + saved:  # else another process got further
                         with suppress(OSError):  # Windows: the copy is open in another process
                             os.replace(self.tmp.name, self._path)
+                        self._saved = saved
                     evict(self._path.parent, cap)
                 _remove(Path(self.tmp.name))
 
@@ -478,6 +497,7 @@ class LogReader:
         if self._download is not None:
             with self._download.cond:
                 self._download.readers -= 1
+                self._download.cond.notify_all()
         for fh in (self._copy, self._text):
             if fh is not None:
                 fh.close()

@@ -207,7 +207,8 @@ text the tools return, not in Jenkins' raw log.
 The search stops once it has `max_matches` matches (default 50) and their context,
 so `total_matches` means "at least this many" unless `scanned_all` is true. Pass `count_all=true` to read the whole log for an exact count. For the
 next batch, pass the result's `next_offset` as `from_offset`: paging that way
-returns every match exactly once, with absolute line numbers.
+returns every match exactly once, with absolute line numbers (a running build's
+unfinished last line may repeat).
 
 ## Log cache
 

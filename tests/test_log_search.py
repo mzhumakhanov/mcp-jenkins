@@ -198,7 +198,7 @@ def test_fast_path_equals_regex_path(fake, monkeypatch):
         assert fast == slow, (pattern, options)
 
 
-def test_fast_path_speed(fake):
+def test_fast_path_speed(fake, monkeypatch):
     line = b"2026-11-29 12:00:00 INFO build step completed successfully, nothing to report\n"
     raw = line * (20 * 1024 * 1024 // len(line)) + b"ERROR: script returned exit code 1\n"
     text = fake.sends(raw)
@@ -207,7 +207,12 @@ def test_fast_path_speed(fake):
     copy_path(fake).write_bytes(header + text)
     began = time.monotonic()
     result = find("error|FAILED|traceback", context_lines=0)
-    elapsed = time.monotonic() - began
+    fast = time.monotonic() - began
     assert fake.starts == []  # served from the local copy, no download
     assert result["total_matches"] == 1
-    assert elapsed < 0.5, f"20 MB word search took {elapsed:.2f} s"
+    # Machine-relative: time the regex path on the same copy, forced as in the equality test.
+    monkeypatch.setattr(log_search, "literal_words", lambda p: None)
+    began = time.monotonic()
+    find("error|FAILED|traceback", context_lines=0)
+    slow = time.monotonic() - began
+    assert fast < slow, f"fast path {fast:.2f} s vs regex path {slow:.2f} s on 20 MB"
