@@ -114,6 +114,8 @@ def main():
     ap.add_argument("--build", type=int, help="build number (default: latest)")
     ap.add_argument("--pattern", default="error|ERROR|FAILED|Traceback",
                     help="regex for the search round-trip check")
+    ap.add_argument("--repeat", type=int, default=0, metavar="N",
+                    help="run N word searches on the local copy; the total must stay under 20 s")
     args = ap.parse_args()
 
     if not all(os.environ.get(v) for v in
@@ -126,7 +128,7 @@ def main():
     os.environ["XDG_CACHE_HOME"] = cache
 
     import requests
-    from mcp_jenkins_client import log_text, pagination
+    from mcp_jenkins_client import log_search, log_text, pagination
     from mcp_jenkins_client.server import get_jenkins_client
     from mcp_jenkins_client.tools import builds, jobs, system
 
@@ -374,6 +376,47 @@ def main():
                 f"30% search {near_s:.1f} s, 80% search {far_s:.1f} s")
 
     check("gate: parallel searches stop at the furthest need (~80%)", _gate_parallel)
+
+    if args.repeat:
+        def _repeat():
+            settle()
+            [copy] = log_text.cache_dir().glob("*.log")
+            full = copy.read_bytes()[log_text.HEADER_BYTES:]
+            first = {}  # plain word -> offset of the first line containing it
+            pos = 0
+            for line in full.split(b"\n"):
+                for token in line.split():
+                    if len(token) >= 5 and log_search.literal_words(
+                            token.decode("utf-8", "replace")) is not None:
+                        first.setdefault(token.lower(), pos)
+                pos += len(line) + 1
+            words = sorted(first, key=first.get)
+            assert len(words) >= args.repeat, f"only {len(words)} distinct plain words in the log"
+            pats = [words[len(words) * k // args.repeat].decode() for k in range(args.repeat)]
+            # The parallel gate leaves an unfinished copy; one full scan completes it,
+            # so every timed search below reads only the local copy.
+            builds.search_build_console(job, build_no, pats[-1],
+                                        max_matches=1, context_lines=0, count_all=True)
+            settle()
+            # A tool call re-fetches the timestamp each time (~0.5 s through the auth
+            # proxy); fetch it once so the gate times the searches, not the network.
+            req = requests.Request("GET", pagination.build_url(job, build_no, "api/json"),
+                                   params={"tree": "timestamp"})
+            timestamp = client.jenkins_request(req).json()["timestamp"]
+            before = len(calls)
+            began = time.monotonic()
+            for pat in pats:
+                res = log_search.search(job, build_no, pat, context_lines=0, max_matches=1,
+                                        ignore_case=True, from_offset=0, count_all=False,
+                                        timestamp=timestamp)
+                assert res["matches"], f"word {pat!r} was not found"
+            elapsed = time.monotonic() - began
+            assert log_requests(calls[before:]) == 0, "a word search re-downloaded the log"
+            assert elapsed < 20, f"{args.repeat} word searches took {elapsed:.1f} s; expected under 20 s"
+            return (f"{args.repeat} word searches in {elapsed:.2f} s "
+                    f"({elapsed / args.repeat * 1000:.0f} ms each), all from the local copy")
+
+        check(f"gate: {args.repeat} word searches on the local copy", _repeat)
 
     failures = [r for r in results if r[0] == FAIL]
     print("\n" + "=" * 72)

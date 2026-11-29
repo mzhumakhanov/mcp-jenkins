@@ -2,13 +2,19 @@
 # SPDX-License-Identifier: MIT
 
 import json
+import random
 import re
+import time
 
 import pytest
 
+from mcp_jenkins_client import log_search
 from mcp_jenkins_client.log_lines import MAX_LINE_BYTES
-from mcp_jenkins_client.log_search import search
+from mcp_jenkins_client.log_search import literal_words, search
+from mcp_jenkins_client.log_text import HEADER_BYTES
 from mcp_jenkins_client.tools.builds import search_build_console
+
+from log_helpers import copy_path
 
 
 def find(pattern, **options):
@@ -153,3 +159,55 @@ def test_char_budget_bounds_the_result(fake):
     fake.raw = b"".join(b"error %d %s\n" % (i, b"z" * 1900) for i in range(200))
     result = find("error", max_matches=200, context_lines=5)
     assert len(json.dumps(result)) < 400_000
+
+
+def test_literal_words():
+    assert literal_words("error|FAILED|traceback") == [b"error", b"FAILED", b"traceback"]
+    assert literal_words("exit code 1|ERROR: script returned") == [
+        b"exit code 1", b"ERROR: script returned"]
+    for bad in ("err.r", "^ERROR", "a||b", "ошибка", ""):
+        assert literal_words(bad) is None
+    for meta in ".^$*+?{}[]\\()":
+        assert literal_words(f"a{meta}b") is None
+
+
+def test_fast_path_equals_regex_path(fake, monkeypatch):
+    rng = random.Random(8)
+    tokens = [b"error", b"FAILED", b"traceback", b"exit code 1", b"ERROR: script returned",
+              b"warn", b"ok", b"step", b"done", b"nothing-here"]
+    fake.raw = b"".join(b"%d %s %s\n" % (i, rng.choice(tokens), b"x" * rng.randrange(40))
+                        for i in range(2000))
+    # re.IGNORECASE folds ſ to s, which bytes.lower() does not: the fast path must
+    # fall back to the regex on such lines.
+    fake.raw += b"\xc5\xbftep ok\n"
+    text = fake.sends(fake.raw)
+    words = [t.decode() for t in tokens]
+    patterns = [rng.choice(words) for _ in range(23)]
+    patterns += ["|".join(rng.sample(words, rng.randrange(2, 5))) for _ in range(23)]
+    patterns += ["step", "step|ok", "warn|step", "done|step"]
+    real = log_search.literal_words
+    for pattern in patterns:
+        options = dict(context_lines=rng.randrange(4), max_matches=rng.randrange(1, 30),
+                       ignore_case=rng.choice((True, False)),
+                       from_offset=rng.choice((0, len(text) // 2, len(text) + 10)),
+                       count_all=rng.choice((True, False)))
+        fast = find(pattern, **options)
+        monkeypatch.setattr(log_search, "literal_words", lambda p: None)
+        slow = find(pattern, **options)
+        monkeypatch.setattr(log_search, "literal_words", real)
+        assert fast == slow, (pattern, options)
+
+
+def test_fast_path_speed(fake):
+    line = b"2026-11-29 12:00:00 INFO build step completed successfully, nothing to report\n"
+    raw = line * (20 * 1024 * 1024 // len(line)) + b"ERROR: script returned exit code 1\n"
+    text = fake.sends(raw)
+    header = json.dumps({"v": 1, "kind": "exact", "raw": len(raw), "margin": 0,
+                         "finished": True, "text": len(text)}).encode().ljust(HEADER_BYTES - 1) + b"\n"
+    copy_path(fake).write_bytes(header + text)
+    began = time.monotonic()
+    result = find("error|FAILED|traceback", context_lines=0)
+    elapsed = time.monotonic() - began
+    assert fake.starts == []  # served from the local copy, no download
+    assert result["total_matches"] == 1
+    assert elapsed < 0.5, f"20 MB word search took {elapsed:.2f} s"

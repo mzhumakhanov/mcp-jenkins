@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
 # SPDX-License-Identifier: MIT
 
-"""Regex search over a build's log text, read through the log store."""
+"""Pattern search over a build's log text, read through the log store."""
 
 import re
 from collections import deque
@@ -17,6 +17,23 @@ SEARCH_CHAR_BUDGET = 200_000
 # How often the search tells the client it is still scanning.
 PROGRESS_EVERY_LINES = 100_000
 
+_METACHARS = b".^$*+?{}[]\\()"
+
+
+def literal_words(pattern: str) -> list[bytes] | None:
+    """The pattern's ``|`` alternatives as bytes when all are plain ASCII words, else None.
+
+    Spaces, colons and dashes are fine (``exit code 1``); regex metacharacters and
+    non-ASCII are not. The caller lowercases the words when matching ignores case.
+    """
+    if not pattern.isascii():
+        return None
+    raw = pattern.encode("ascii")
+    if raw.translate(None, _METACHARS) != raw:
+        return None
+    words = raw.split(b"|")
+    return words if all(words) else None
+
 
 def search(
     job_name: str,
@@ -30,8 +47,10 @@ def search(
     count_all: bool,
     timestamp: int | None = None,
 ) -> dict:
-    """Matches of ``pattern`` (``re.search`` per line) in lines starting at or after ``from_offset``.
+    """Matches of ``pattern`` in lines starting at or after ``from_offset``.
 
+    Plain-word patterns (``literal_words``) match by substring search, others by
+    ``re.search`` per line; both give identical results.
     The log is always read from 0, so line numbers are absolute and context before
     ``from_offset`` is there. Stops once ``max_matches`` matches and their context are
     collected, unless ``count_all``. ``next_offset`` is where the next page starts: the
@@ -39,6 +58,25 @@ def search(
     the start of its unfinished last line.
     """
     regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)  # before any request
+    words = literal_words(pattern)
+    if words is None:
+        hit = regex.search
+    else:
+        if ignore_case:
+            words = [w.lower() for w in words]
+
+        def hit(text):
+            # bytes.lower() folds only ASCII; re.IGNORECASE also folds e.g. ſ and K.
+            if ignore_case and not text.isascii():
+                return regex.search(text)
+            hay = text.encode("utf-8")
+            if ignore_case:
+                hay = hay.lower()
+            for w in words:
+                if w in hay:
+                    return True
+            return False
+
     context_lines = max(0, min(int(context_lines), 20))
     max_matches = max(1, min(int(max_matches), 200))
     from_offset = max(0, int(from_offset))
@@ -74,7 +112,7 @@ def search(
                 entry["after"].append(clipped)
                 used += len(clipped)
             pending = [entry for entry in pending if len(entry["after"]) < context_lines]
-            if offset >= from_offset and regex.search(text):
+            if offset >= from_offset and hit(text):
                 total += 1
                 if not full:
                     entry = {"line_number": number, "byte_offset": offset, "line": clipped,
