@@ -214,9 +214,12 @@ unfinished last line may repeat).
 
 The first read of a build's log downloads it from Jenkins and keeps an exact copy
 on disk, so later searches and reads of that build — also in later sessions — read
-the local copy instead of downloading it again. A running build's copy is extended
-with only what was added. Parallel calls in one session share one download per
-build.
+the local copy instead of downloading it again. A log is downloaded only as far as
+a call needs (a search stops at its matches); a later call resumes from where the
+last download stopped. A running build's copy is extended with only what was added.
+Parallel calls in one session share one download per build. Word searches
+(`error|FAILED|traceback`) use a fast substring path. Design:
+[`docs/superpowers/specs/2026-11-29-log-reading-design.md`](docs/superpowers/specs/2026-11-29-log-reading-design.md).
 
 - Location: `$XDG_CACHE_HOME/mcp-jenkins-client/logs/`, default
   `~/.cache/mcp-jenkins-client/logs/`.
