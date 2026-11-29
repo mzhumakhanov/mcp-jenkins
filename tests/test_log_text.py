@@ -29,7 +29,7 @@ def test_first_read_downloads_and_saves_a_finished_copy(fake):
     [path] = cache_dir().glob("*.log")
     assert path == copy_path(fake)
     assert path.read_bytes()[HEADER_BYTES:] == fake.sends(fake.raw)
-    assert header(path) == {"v": 1, "kind": "exact", "raw": 4, "margin": 0, "finished": True}
+    assert header(path) == {"v": 1, "kind": "exact", "raw": 4, "margin": 0, "finished": True, "text": 6}
     assert list(cache_dir().glob("*.tmp-*")) == []
 
 
@@ -143,12 +143,14 @@ def test_poll_with_nothing_new_keeps_the_copy(fake):
     assert list(cache_dir().glob("*.tmp-*")) == []
 
 
-def test_unframed_response_is_not_saved(fake):
+def test_unframed_response_is_saved_as_an_estimate(fake):
     fake.raw, fake.framing = b"a\nb\n", "close"
     with log_chunks("my-job", 1) as reader:
         assert b"".join(reader) == fake.sends(fake.raw)
         assert reader.finished is False
-    assert list(cache_dir().iterdir()) == []
+    # Its end may be a silent truncation: kept like a broken stream's text.
+    assert header(copy_path(fake))["kind"] == "estimate"
+    assert list(cache_dir().glob("*.tmp-*")) == []
 
 
 def test_deleted_build_raises_and_serves_no_copy(fake):

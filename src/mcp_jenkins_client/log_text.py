@@ -3,12 +3,15 @@
 
 """Local copies of build logs: the text exactly as Jenkins sent it, downloaded on demand.
 
-A copy is ``<key>.log``: a ``HEADER_BYTES`` JSON header, then the text from byte 0.
-Text offsets exclude the header. Saves swap a whole temp file in with ``os.replace``,
-so a reader never sees a half-written copy.
+A copy is ``<key>.log``: a ``HEADER_BYTES`` JSON header, then the text from byte 0,
+ending at a line end unless the log is finished. Text offsets exclude the header. The
+raw position of its end is ``exact`` or an ``estimate`` (a lower bound and how far
+past it the end can be); an estimate resumes by finding the copy's tail in a download
+started a little before the bound. Saves swap a whole temp file in with
+``os.replace``, so a reader never sees a half-written copy.
 
 Within a process a build has at most one download at a time, a background thread
-that every reader of that build follows.
+that every reader of that build follows. It stops once the last reader has left.
 
 The cache only makes reads faster: when it is off (``JENKINS_LOG_CACHE_MB=0`` or a
 cache error) readers stream from Jenkins instead. After each save, copies unread for
@@ -24,7 +27,8 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
+from itertools import chain
 from pathlib import Path
 
 import requests
@@ -38,6 +42,9 @@ READ_BYTES = 1024 * 1024  # local reads
 DOWNLOAD_BYTES = 64 * 1024  # iter_content chunk size
 COPY_DAYS = 7  # copies unread this long are deleted
 TMP_HOURS = 1  # temp files untouched this long are a dead process's leftovers
+OVERLAP = 72 * 1024  # an estimate resumes this far before its lower bound
+NEEDLES = (4 * 1024, 64 * 1024)  # tails of the copy looked for in the overlap, in turn
+_CONTINUATION = bytes(range(0x80, 0xC0))  # UTF-8 bytes that start no character
 
 # Guards _downloads. In this process a copy file changes only under it, so a reader
 # that opens a copy under it sees the copy its download started from.
@@ -46,6 +53,15 @@ _downloads: dict[Path, "_Download"] = {}
 # Set once, by a cache error; a lone bool needs no lock. A reader racing the switch
 # may still start one cached download, which fails or works like any other.
 _cache_off = False
+
+
+def lower_bound(start: int, nbytes: int, continuation_bytes: int, crlf: int) -> tuple[int, int]:
+    """``(bound, margin)`` for a download from raw position ``start`` that received
+    ``nbytes``: the raw position it reached is at least ``bound``, at most ``bound + margin``.
+
+    Every character comes from at least one raw byte, except a CR Jenkins added before
+    an LF, in any ASCII-compatible charset: the bound never passes the true position."""
+    return start + (nbytes - continuation_bytes) - crlf, continuation_bytes + crlf
 
 
 def build_key(job_name: str, build_number: int, timestamp: int) -> str:
@@ -118,9 +134,51 @@ def evict(directory: Path, cap_bytes: int, now: float | None = None) -> None:
             total -= size
 
 
-def _header(raw: int, finished: bool) -> bytes:
-    header = {"v": 1, "kind": "exact", "raw": raw, "margin": 0, "finished": finished}
+def _header(kind: str, raw: int, margin: int, finished: bool, text: int) -> bytes:
+    """``raw`` is the raw position of the copy's end (``exact``) or its lower bound
+    (``estimate``, at most ``margin`` early); ``text`` is the copy's length."""
+    header = {"v": 1, "kind": kind, "raw": raw, "margin": margin, "finished": finished, "text": text}
     return json.dumps(header).encode().ljust(HEADER_BYTES - 1) + b"\n"
+
+
+def _continuation(data: bytes) -> int:
+    return len(data) - len(data.translate(None, _CONTINUATION))
+
+
+def _take(chunks: Iterator[bytes], n: int) -> bytes:
+    """At least ``n`` bytes from ``chunks``, fewer only if they end first."""
+    head = bytearray()
+    for chunk in chunks:
+        head += chunk
+        if len(head) >= n:
+            break
+    return bytes(head)
+
+
+class _Received:
+    """Counts over what one response sent, from its first byte, for ``lower_bound``."""
+
+    def __init__(self, start: int):
+        self.start = start  # raw position of the first byte
+        self.nbytes = self.continuation = self.crlf = 0
+        self.line_end = self.line_continuation = 0  # just after the last LF
+        self.tail_ascii = True  # whether the bytes after it are ASCII
+        self._last = b""
+
+    def add(self, chunk: bytes) -> None:
+        cut = chunk.rfind(b"\n") + 1
+        head = _continuation(chunk[:cut])
+        if cut:
+            self.line_end, self.line_continuation = self.nbytes + cut, self.continuation + head
+            self.tail_ascii = True
+        self.tail_ascii = self.tail_ascii and chunk[cut:].isascii()
+        self.continuation += head + _continuation(chunk[cut:])
+        self.crlf += chunk.count(b"\r\n") + (self._last == b"\r" and chunk[:1] == b"\n")
+        self.nbytes, self._last = self.nbytes + len(chunk), chunk[-1:]
+
+    def bound(self) -> tuple[int, int]:
+        """At the last line end; every CRLF comes before it."""
+        return lower_bound(self.start, self.line_end, self.line_continuation, self.crlf)
 
 
 def _write_chunk(fh, data: bytes) -> None:
@@ -132,7 +190,8 @@ def _write_chunk(fh, data: bytes) -> None:
 def _open_copy(path: Path):
     """The copy's open file, header and text length; ``(None, None, 0)`` without one.
 
-    An empty file is no copy: a replaced copy that could not be removed."""
+    An empty file is no copy: a replaced copy that could not be removed. The file can
+    hold more than the text: a cut-off last line that readers still read when saved."""
     try:
         fh = open(path, "rb")
     except FileNotFoundError:
@@ -146,7 +205,7 @@ def _open_copy(path: Path):
     if header is None:
         fh.close()
         return None, None, 0
-    return fh, header, os.fstat(fh.fileno()).st_size - HEADER_BYTES
+    return fh, header, header.get("text", os.fstat(fh.fileno()).st_size - HEADER_BYTES)
 
 
 def _framing(headers) -> tuple[bool, bool]:
@@ -186,17 +245,20 @@ class _Download:
     text is left out (readers read it from the copy) and written in only when saving.
     ``published`` is how much text readers may read. It covers the copy only once the
     response showed the copy is still current. Readers read every field under ``cond``.
+
+    The download stops once no reader is left (``stopped``); a reader arriving after
+    that waits for ``done``, when the copy is saved, and resumes from it.
     """
 
     def __init__(self, url: str, path: Path):
         self.cond = threading.Condition()
-        self.readers = 0
+        self.readers = 1  # the reader starting it, counted before the thread runs
         self.copy_len = self.published = 0
-        self.done = self.finished = False
-        self.error: Exception | None = None
+        self.done = self.finished = self.stopped = False
+        self.error: BaseException | None = None
         self._url, self._path = url, path
-        self._copy, header, self._copy_size = _open_copy(path)
-        self._raw = header["raw"] if header else 0
+        self._copy, self._header, self._copy_size = _open_copy(path)
+        self._broken: Exception | None = None  # the stream's error, raised once saved
         self.tmp = None
         name = f"{path.stem}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
         try:
@@ -227,47 +289,150 @@ class _Download:
         error, finished = None, False
         try:
             finished = self._fetch()
-        except Exception as exc:  # reaches every reader still following
+        except BaseException as exc:  # reaches every reader still following
             error = exc
         finally:
             with self.cond:
                 self.done, self.error, self.finished = True, error, finished
                 self.cond.notify_all()
 
+    def _get(self, responses: ExitStack, start: int) -> Iterator[bytes]:
+        """Closes the previous response and requests the log from raw ``start``: its
+        chunks, counted in ``_got``. A start past the end is answered from byte 0."""
+        responses.close()
+        request = requests.Request("GET", self._url, params={"start": start})
+        self._response = responses.enter_context(
+            closing(get_jenkins_client().jenkins_request(request, stream=True))
+        )
+        self._size = int(self._response.headers["X-Text-Size"])
+        self._got = _Received(0 if self._size < start else start)
+        return self._chunks(self._response, self._got)
+
+    def _chunks(self, response, got: _Received) -> Iterator[bytes]:
+        """The response's chunks, counted. Ends early once no reader is left (``stopped``)
+        or the stream broke (``_broken``), so that what arrived can still be saved."""
+        try:
+            for chunk in response.iter_content(DOWNLOAD_BYTES):
+                got.add(chunk)
+                yield chunk
+                with self.cond:
+                    self.stopped = self.readers == 0
+                if self.stopped:
+                    return
+        except Exception as exc:
+            self._broken = exc
+
+    def _discard(self) -> None:
+        """The log was replaced: the copy goes, so that no later reader trusts it."""
+        with _lock:
+            if not _remove(self._path):  # Windows: open elsewhere
+                with _cache_write():
+                    open(self._path, "wb").close()  # emptied: never trusted
+        self._copy.close()
+        self._copy, self._header, self._copy_size = None, None, 0
+
+    def _align(self, responses: ExitStack):
+        """Requests the log and reads past what the copy holds: ``(chunks, lead)``, the
+        new text and the response bytes before it; ``None`` if it stopped or broke first."""
+        header, copy_len = self._header, self._copy_size
+        if header is None or header["kind"] == "exact":
+            start = header["raw"] if header else 0
+            chunks = self._get(responses, start)
+            if self._got.start < start:  # the log was replaced; answered from byte 0
+                self._discard()
+            self._publish(self._copy_size, self._copy_size)
+            return chunks, 0
+        self._copy.seek(HEADER_BYTES + max(0, copy_len - NEEDLES[-1]))
+        tail = self._copy.read(min(copy_len, NEEDLES[-1]))
+        start = max(0, header["raw"] - OVERLAP)
+        chunks = self._get(responses, start)
+        if self._got.start == start:
+            self._publish(copy_len, copy_len)
+            # Holds the copy's end. The margin covers the text the copy's last download
+            # counted; the overlap can start up to OVERLAP before that download did, and
+            # there a raw byte is at most 3 bytes as sent (U+FFFD).
+            window = header["margin"] + 3 * OVERLAP
+            head = _take(chunks, window)
+            if self.stopped or self._broken is not None:  # a part of the window proves nothing
+                return None
+            for needle in (tail[-n:] for n in NEEDLES):
+                at = head.find(needle, 0, window)
+                if at >= 0 and head.find(needle, at + 1, window) < 0:
+                    return chain([head[at + len(needle):]], chunks), at + len(needle)
+            # No unique match: from byte 0, which this response already is if it started there.
+            chunks = self._get(responses, 0) if start else chain([head], chunks)
+        first = self._skip(chunks, tail[-NEEDLES[0]:])
+        if first is None:
+            return None
+        self._publish(copy_len, copy_len)
+        return chain([first], chunks), copy_len
+
+    def _skip(self, chunks: Iterator[bytes], needle: bytes) -> bytes | None:
+        """Reads a response from byte 0 past the copy's length, which must end there with
+        ``needle``: the bytes after it, or ``None`` if it stopped or broke first. It never
+        writes, so readers following the copy keep valid text."""
+        n, pos, held = self._copy_size, 0, b""
+        for chunk in chunks:
+            pos += len(chunk)
+            held = (held + chunk)[-(len(needle) + len(chunk)):]
+            if pos >= n:
+                rest = len(held) - (pos - n)
+                if held[rest - len(needle):rest] == needle:
+                    return held[rest:]
+                break
+        if self.stopped or self._broken is not None:
+            return None
+        self._discard()  # shorter than the copy, or other text where its end was
+        raise RuntimeError("the build's log was replaced on the server; retry")
+
     def _fetch(self) -> bool:
-        """Download to the end of the response and save; whether the log is complete."""
+        """Download until the response ends or no reader is left, then save what arrived;
+        whether the log is complete."""
         saved = None  # text length of a temp file that became a whole copy
         try:
             cap = Settings().jenkins_log_cache_mb * 1024 * 1024
-            request = requests.Request("GET", self._url, params={"start": self._raw})
-            with closing(get_jenkins_client().jenkins_request(request, stream=True)) as response:
-                size = int(response.headers["X-Text-Size"])
-                copy_len = self._copy_size
-                if size < self._raw:  # the log was replaced; Jenkins answered from byte 0
-                    with _lock:
-                        if not _remove(self._path):  # Windows: open elsewhere
-                            with _cache_write():
-                                open(self._path, "wb").close()  # emptied: never trusted
-                    self._copy.close()
-                    self._copy, copy_len = None, 0
+            with ExitStack() as responses:
+                aligned = self._align(responses)
+                if aligned is None:  # nothing appended: the old copy stays as it was
+                    if self._broken is not None:
+                        raise self._broken
+                    return False
+                chunks, lead = aligned
+                old, copy_len = self._header, self._copy_size
                 self.tmp.seek(HEADER_BYTES + copy_len)
                 end = copy_len
-                self._publish(end, copy_len)
-                for chunk in response.iter_content(DOWNLOAD_BYTES):
+                for chunk in chunks:
                     self._write(chunk)
                     end += len(chunk)
                     self._publish(end, copy_len)
-                framed, finished = _framing(response.headers)
+                framed, finished = _framing(self._response.headers)
+            got = self._got
+            ended = framed and not self.stopped and self._broken is None
+            finished = finished and ended
+            cut = copy_len + got.line_end - lead  # the text's last line end
+            if ended and (finished or got.tail_ascii):  # an ASCII tail's raw length is its own
+                keep = end if finished else cut
+                header = _header("exact", self._size - (end - keep), 0, finished, keep)
+                changed = keep > copy_len or finished or (old is not None and old["kind"] == "estimate")
+            else:
+                keep, header, changed = cut, _header("estimate", *got.bound(), False, cut), cut > copy_len
             # An empty poll changes nothing; a copy over the cap on its own is not kept.
-            if framed and (end > copy_len or finished) and HEADER_BYTES + end <= cap:
+            if changed and HEADER_BYTES + keep <= cap:
                 self.tmp.seek(HEADER_BYTES)
                 if self._copy is not None:
                     self._copy.seek(HEADER_BYTES)
-                    for piece in iter(lambda: self._copy.read(READ_BYTES), b""):
+                    left = copy_len
+                    while left:
+                        piece = self._copy.read(min(READ_BYTES, left))
+                        if not piece:
+                            raise RuntimeError("log cache copy ends early; retry")
                         self._write(piece)
+                        left -= len(piece)
                 self.tmp.seek(0)
-                self._write(_header(size, finished))
-                saved = end
+                self._write(header)
+                saved = keep
+            if self._broken is not None:
+                raise self._broken
             return finished
         finally:
             with _lock:  # leave the registry as the copy changes: later readers see the result
@@ -318,21 +483,29 @@ class LogReader:
                 fh.close()
 
     def _open(self, url: str, path: Path) -> Iterator[bytes]:
-        with _lock:
-            self._copy, header, size = _open_copy(path)
-            if header is not None:
-                os.utime(path)  # recently read: evicted last
-                if header["finished"]:
-                    self.length, self.finished = size, True
-                    return self._read(self._start, size, size)
-            download = _downloads.get(path)
-            if download is None:
-                download = _downloads[path] = _Download(url, path)
-            self._text = open(download.tmp.name, "rb")
-            with download.cond:
-                download.readers += 1
-            self._download = download
-        return self._follow()
+        while True:
+            with _lock:
+                self._copy, header, size = _open_copy(path)
+                if header is not None:
+                    os.utime(path)  # recently read: evicted last
+                    if header["finished"]:
+                        self.length, self.finished = size, True
+                        return self._read(self._start, size, size)
+                download = _downloads.get(path)
+                if download is None:
+                    self._download = _downloads[path] = _Download(url, path)  # counts this reader
+                else:
+                    with download.cond:  # joining before the download stops cancels the stop
+                        if not download.stopped:
+                            download.readers += 1
+                            self._download = download
+                if self._download is not None:
+                    self._text = open(self._download.tmp.name, "rb")
+                    return self._follow()
+                if self._copy is not None:
+                    self._copy.close()
+            with download.cond:  # stopping: resume from what it saves
+                download.cond.wait_for(lambda: download.done)
 
     def _follow(self) -> Iterator[bytes]:
         download, pos, mb = self._download, self._start, 0

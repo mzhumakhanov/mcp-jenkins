@@ -13,7 +13,7 @@ import requests
 from mcp_jenkins_client import log_text
 from mcp_jenkins_client.log_text import HEADER_BYTES, cache_dir, log_chunks
 
-from log_helpers import copy_path, read
+from log_helpers import copy_path, read, take
 
 LINES = b"".join(b"line %03d\n" % i for i in range(100))  # sent as 100 lines of 10 bytes
 
@@ -32,22 +32,13 @@ def gate(fake):
     return step
 
 
-def take(reader, n):
-    """Read ``reader`` until it has ``n`` bytes, then leave."""
-    text = b""
-    for chunk in reader:
-        text += chunk
-        if len(text) >= n:
-            break
-    return text
-
-
 def test_readers_answer_as_their_text_arrives(fake):
     fake.raw, fake.chunk_size = LINES, 100  # ten chunks, 10% each
     full = fake.sends(LINES)
     step = gate(fake)
     with ExitStack() as stack, ThreadPoolExecutor(3) as pool:
         readers = [stack.enter_context(log_chunks("my-job", 1)) for _ in range(3)]
+        [download] = log_text._downloads.values()
         early, middle, late = (pool.submit(take, r, n) for r, n in zip(readers, (100, 500, 900)))
         step(1)
         assert early.result(timeout=5)[:100] == full[:100]
@@ -58,6 +49,8 @@ def test_readers_answer_as_their_text_arrives(fake):
         step(4)
         assert late.result(timeout=5)[:900] == full[:900]
         step(1)
+        with download.cond:  # read to its end while readers stay: saved whole
+            assert download.cond.wait_for(lambda: download.done, timeout=5)
     assert read() == full
     assert fake.starts == [0]
 
@@ -91,14 +84,15 @@ def test_error_reaches_every_registered_reader(fake):
             with pytest.raises(requests.exceptions.ChunkedEncodingError):
                 future.result(timeout=5)
         assert fake.closed == 1
-        assert list(cache_dir().iterdir()) == []  # the temp file is gone
+        assert list(cache_dir().glob("*.tmp-*")) == []
+        assert copy_path(fake).read_bytes()[HEADER_BYTES:] == fake.sends(LINES)[:50]  # kept
         fake.fail_after = fake.throttle = None
         assert read() == fake.sends(LINES)  # the failed readers are still registered
     assert len(fake.starts) == 2
 
 
 def test_reader_leaving_through_an_exception_unregisters(fake):
-    fake.raw, fake.throttle = LINES, threading.Event()
+    fake.raw, fake.chunk_size, fake.throttle = LINES, 100, threading.Event()
     with pytest.raises(ValueError):
         with log_chunks("my-job", 1):
             [download] = log_text._downloads.values()
@@ -106,11 +100,11 @@ def test_reader_leaving_through_an_exception_unregisters(fake):
             raise ValueError
     assert download.readers == 0
     fake.throttle.set()
-    with download.cond:  # the download still runs to the end
+    with download.cond:  # no reader left: the download stops after its next chunk
         assert download.cond.wait_for(lambda: download.done, timeout=5)
     path = copy_path(fake)
-    assert path.read_bytes()[HEADER_BYTES:] == fake.sends(LINES)
-    assert json.loads(path.read_bytes()[:HEADER_BYTES])["finished"] is True
+    assert path.read_bytes()[HEADER_BYTES:] == fake.sends(LINES)[:100]
+    assert json.loads(path.read_bytes()[:HEADER_BYTES])["kind"] == "estimate"
     assert list(cache_dir().glob("*.tmp-*")) == []
     assert fake.closed == 1
     assert log_text._downloads == {}

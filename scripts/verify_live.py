@@ -8,7 +8,10 @@ fail against a real server: the progressive-log API, the local log copy (one
 download shared by parallel searches, later searches read it), search offsets
 that read back exactly on their line, multibranch URL encoding, and the wfapi
 stage drill-down. It uses a fresh temporary log cache, so the first search
-always downloads the log.
+always downloads the log. The stop-early gate then repeats this on fresh
+caches: a search downloads only up to its match, a later one re-sends only
+the overlap, and parallel searches stop at the furthest need. Every search
+reports the bytes it downloaded.
 
 STRICTLY READ-ONLY — never triggers, stops, cancels or deletes anything.
 Credentials come from a .mcp.json (or the environment) and are never printed.
@@ -30,6 +33,7 @@ import argparse
 import atexit
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -58,6 +62,29 @@ def check(name, fn):
         results.append((FAIL, name, f"{type(e).__name__}: {e}"))
         print(f"  FAIL  {name} — {type(e).__name__}: {e}")
     return False
+
+
+def pick_pattern(text, target):
+    """A regex whose first match is a line near byte ``target`` of the sent text:
+    a word (or the whole line) whose first occurrence is on that line."""
+    low = text.lower()
+    pos = min(target, len(text) - 1)
+    for _ in range(500):
+        end = text.find(b"\n", pos)
+        if end < 0:
+            break
+        start = text.rfind(b"\n", 0, end) + 1
+        line = text[start:end]
+        if line.endswith(b"\r"):  # the search matches lines without their terminator
+            line = line[:-1]
+        if line.isascii():
+            for token in line.split():
+                if len(token) >= 5 and start <= low.find(token.lower()) < end:
+                    return re.escape(token.decode()), start
+            if len(line) <= 2000 and low.find(line.lower()) == start:
+                return re.escape(line.decode()), start
+        pos = end + 1
+    raise AssertionError(f"no line with a unique first occurrence near offset {target}")
 
 
 def load_creds(mcp_json):
@@ -99,20 +126,51 @@ def main():
     os.environ["XDG_CACHE_HOME"] = cache
 
     import requests
-    from mcp_jenkins_client import pagination
+    from mcp_jenkins_client import log_text, pagination
     from mcp_jenkins_client.server import get_jenkins_client
     from mcp_jenkins_client.tools import builds, jobs, system
 
-    # Count every request, to tell a download from a read of the local copy.
+    # Count every request and every log byte, to tell a download from a read of the
+    # local copy and to measure how far a search downloaded.
     client = get_jenkins_client()
     calls = []  # request URLs; list.append is thread-safe
+    starts = []  # progressiveText start parameters
+    totals = []  # bytes sent per progressiveText response, appended when it ends
     send = client.jenkins_request
 
     def counting(req, *args, **kwargs):
         calls.append(req.url)
-        return send(req, *args, **kwargs)
+        response = send(req, *args, **kwargs)
+        if kwargs.get("stream") and req.url.endswith("/logText/progressiveText"):
+            starts.append(req.params["start"])
+            iter_content = response.iter_content
+
+            def counted(chunk_size=None, *a, **k):
+                total = 0
+                try:
+                    for chunk in iter_content(chunk_size, *a, **k):
+                        total += len(chunk)
+                        yield chunk
+                finally:
+                    totals.append(total)
+
+            response.iter_content = counted
+        return response
 
     client.jenkins_request = counting
+
+    def settle():
+        for d in list(log_text._downloads.values()):
+            with d.cond:
+                assert d.cond.wait_for(lambda: d.done, timeout=300), "download did not finish"
+
+    def fresh_cache():
+        settle()
+        for p in log_text.cache_dir().iterdir():
+            p.unlink()
+
+    def downloaded(before):
+        return sum(totals[before:])
 
     print(f"\nJenkins : {os.environ['JENKINS_URL']}")
     print(f"code    : {os.path.join(REPO, 'src')}\n" + "=" * 72)
@@ -168,7 +226,7 @@ def main():
     found = {}
 
     def _first():
-        before = len(calls)
+        before, bytes_before = len(calls), len(totals)
         with ThreadPoolExecutor(2) as pool:
             runs = [f.result() for f in [pool.submit(timed_search) for _ in range(2)]]
         n = log_requests(calls[before:])
@@ -176,20 +234,21 @@ def main():
         found.update(res)
         assert n == 1, f"{n} progressiveText requests; the log should be downloaded once"
         assert runs[1][0]["matches"] == res["matches"], "the two searches disagree"
-        return (f"1 progressiveText request, {max(s for _, s in runs):.1f} s; "
+        return (f"1 progressiveText request, {downloaded(bytes_before):,} bytes, "
+                f"{max(s for _, s in runs):.1f} s; "
                 f"{res['total_matches']} matches over {res['lines_scanned']:,} lines")
 
     check("first search: two in parallel download the log once", _first)
 
     def _second():
-        before = len(calls)
+        before, bytes_before = len(calls), len(totals)
         res, secs = timed_search()
         urls = calls[before:]
         assert (len(urls), log_requests(urls)) == (1, 0), (
             f"{len(urls)} requests, {log_requests(urls)} progressiveText; "
             "expected only the key request")
         assert res["matches"] == found.get("matches"), "results differ from the first search"
-        return f"1 request (the key), no progressiveText, {secs:.1f} s"
+        return f"1 request (the key), {downloaded(bytes_before)} bytes downloaded, {secs:.1f} s"
 
     check("second search reads the local copy", _second)
 
@@ -248,6 +307,73 @@ def main():
                 f"multibranch={builds._is_multibranch(info)}")
 
     check("build_job parameterization probe", _params)
+
+    # Stop-early gate: each scenario starts from a fresh cache, so its first search
+    # downloads only as far as it needs and a later one resumes by overlap matching.
+    [copy] = log_text.cache_dir().glob("*.log")
+    full = copy.read_bytes()[log_text.HEADER_BYTES:]
+    size = len(full)
+    mid_pat, mid_at = pick_pattern(full, size // 2)
+    near_pat, _ = pick_pattern(full, size * 3 // 10)
+    far_pat, _ = pick_pattern(full, size * 8 // 10)
+
+    def _gate_first():
+        fresh_cache()
+        before = len(totals)
+        res = json.loads(builds.search_build_console(
+            job, build_no, mid_pat, max_matches=1, context_lines=0))
+        settle()
+        got = downloaded(before)
+        assert res["matches"], "the middle word was not found"
+        assert 0.35 * size < got < 0.65 * size, (
+            f"downloaded {got:,} bytes; expected about half of {size:,}")
+        return (f"{got:,} bytes ({got / size:.0%} of the log), "
+                f"match at {res['matches'][0]['byte_offset']:,}")
+
+    check("gate: first search stops at its match (~half the log)", _gate_first)
+
+    def _gate_overlap():
+        before = len(totals)
+        end = json.loads(copy.read_bytes()[:log_text.HEADER_BYTES])["text"]
+        pat, _ = pick_pattern(full, end + 2048)
+        res = json.loads(builds.search_build_console(
+            job, build_no, pat, max_matches=1, context_lines=0))
+        settle()
+        got = downloaded(before)
+        assert res["matches"] and res["matches"][0]["byte_offset"] > mid_at, (
+            "the later search did not match beyond the first one")
+        assert log_text.OVERLAP <= got < 0.25 * size, (
+            f"re-sent {got:,} bytes; expected about the overlap, not the log")
+        return (f"{got:,} bytes re-sent (start={starts[-1]:,}), "
+                f"match at {res['matches'][0]['byte_offset']:,}")
+
+    check("gate: a later search re-sends only the overlap", _gate_overlap)
+
+    def _gate_parallel():
+        fresh_cache()
+        before, bytes_before = len(calls), len(totals)
+
+        def run(pat):
+            began = time.monotonic()
+            res = json.loads(builds.search_build_console(
+                job, build_no, pat, max_matches=1, context_lines=0))
+            return res, time.monotonic() - began
+
+        with ThreadPoolExecutor(2) as pool:
+            near_f, far_f = pool.submit(run, near_pat), pool.submit(run, far_pat)
+            near, near_s = near_f.result(timeout=300)
+            far, far_s = far_f.result(timeout=300)
+        settle()
+        got, n = downloaded(bytes_before), log_requests(calls[before:])
+        assert near["matches"] and far["matches"], "the 30%/80% words were not found"
+        assert n == 1, f"{n} progressiveText requests; expected one shared download"
+        assert 0.8 * size <= got < 0.95 * size, (
+            f"downloaded {got:,} bytes; expected about 80% of {size:,}")
+        assert near_s <= far_s, "the 30% search did not answer first"
+        return (f"{got:,} bytes ({got / size:.0%}), 1 request; "
+                f"30% search {near_s:.1f} s, 80% search {far_s:.1f} s")
+
+    check("gate: parallel searches stop at the furthest need (~80%)", _gate_parallel)
 
     failures = [r for r in results if r[0] == FAIL]
     print("\n" + "=" * 72)

@@ -13,3 +13,13 @@ def read(start=0):
 
 def copy_path(fake):
     return cache_dir() / f"{build_key('my-job', 1, fake.timestamp)}.log"
+
+
+def take(reader, n):
+    """Read ``reader`` until it has ``n`` bytes, then leave."""
+    text = b""
+    for chunk in reader:
+        text += chunk
+        if len(text) >= n:
+            break
+    return text
