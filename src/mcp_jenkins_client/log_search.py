@@ -95,7 +95,7 @@ def search(
         "matches": matches,
         "returned": len(matches),
         "total_matches": total,
-        "truncated": total > len(matches),
+        "truncated": total > len(matches) or not scanned_all,
         "scanned_all": scanned_all,
         "next_offset": next_offset,
         "lines_scanned": lines,

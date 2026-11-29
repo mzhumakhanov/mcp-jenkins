@@ -77,6 +77,7 @@ def test_total_matches_is_at_least_when_stopped_early(fake):
     assert result["scanned_all"] is False
     assert 5 <= result["total_matches"] < 100
     assert result["matches"][-1]["after"] == ["error 5", "error 6"]
+    assert find("error", max_matches=5, context_lines=0)["truncated"] is True
 
 
 def test_from_offset_pages_every_match_exactly_once(fake):
