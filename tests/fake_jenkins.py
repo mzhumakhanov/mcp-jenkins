@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 import jenkins
 import requests
 
+from mcp_jenkins_client.build_ref import ALIASES
+
 
 class FakeResponse:
     def __init__(self, fake, headers, body):
@@ -39,7 +41,8 @@ class FakeResponse:
 
 
 class FakeJenkins:
-    def __init__(self):
+    def __init__(self, number: int = 1):
+        self.number = number
         self.raw = b""
         self.running = False
         self.charset = "utf-8"
@@ -74,7 +77,11 @@ class FakeJenkins:
         if path.endswith("/api/json"):
             if self.deleted:
                 raise jenkins.NotFoundException("deleted")
-            return FakeResponse(self, {}, json.dumps({"timestamp": self.timestamp}).encode())
+            if any(path.endswith(f"/{alias}/api/json") for alias in ALIASES):
+                payload = {"number": self.number, "timestamp": self.timestamp}
+            else:
+                payload = {"timestamp": self.timestamp}
+            return FakeResponse(self, {}, json.dumps(payload).encode())
         raise AssertionError(f"unexpected request {req.url}")
 
     def _log(self, start):

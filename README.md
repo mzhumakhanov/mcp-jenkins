@@ -116,6 +116,7 @@ For the Docker image, the client starts a container for each session:
 - `search_jobs` — Search jobs by regex across all folder depths
 
 ### Builds (16 tools)
+Every build tool except `delete_build` accepts `lastBuild`, `lastSuccessfulBuild`, `lastFailedBuild` or `lastCompletedBuild` in place of a build number; responses to an alias include the resolved `build_number`. Right after `build_job`, `lastBuild` is still the previous build — use the build number from `wait_for_queue_item`.
 - `list_builds` — List builds for a job with pagination (optionally with each build's result and parameters)
 - `build_job` — Trigger a build (auto-routes parameterized jobs to `buildWithParameters`; on a multibranch project, starts a branch scan)
 - `get_build_info` — Get full build details

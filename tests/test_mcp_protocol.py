@@ -142,6 +142,37 @@ def test_search_through_the_mcp_protocol(fake):
     assert found["scanned_all"] is True
 
 
+def test_build_number_accepts_a_number_and_an_alias(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = [
+        _json_response({"number": 42, "result": "SUCCESS", "building": False}),
+        _json_response({"number": 7, "timestamp": 123}),
+        _json_response({"number": 7, "result": "FAILURE", "building": False}),
+    ]
+    numeric, _ = _call_collecting_progress(
+        "get_build_status", {"job_name": "my-job", "build_number": 42}
+    )
+    aliased, _ = _call_collecting_progress(
+        "get_build_status", {"job_name": "my-job", "build_number": "lastBuild"}
+    )
+    assert json.loads(numeric.content[0].text)["result"] == "SUCCESS"
+    payload = json.loads(aliased.content[0].text)
+    assert payload["result"] == "FAILURE"
+    assert payload["build_number"] == 7
+
+
+def test_delete_build_rejects_an_alias(mock_client):
+    async def scenario():
+        async with create_connected_server_and_client_session(mcp) as client:
+            return await client.call_tool(
+                "delete_build", {"job_name": "my-job", "build_number": "lastBuild"}
+            )
+
+    result = anyio.run(scenario)
+    assert result.isError
+    mock_client.delete_build.assert_not_called()
+
+
 def test_server_reports_its_own_version(monkeypatch):
     """FastMCP has no version setting, so the SDK reported its own (mcp 1.x) instead."""
     received = {}
