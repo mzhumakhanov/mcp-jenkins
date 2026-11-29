@@ -12,3 +12,18 @@ def mock_client(monkeypatch):
     import mcp_jenkins_client.server as server_module
     monkeypatch.setattr(server_module, "_jenkins_client", client)
     return client
+
+
+@pytest.fixture(autouse=True)
+def isolated_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+
+@pytest.fixture
+def fake(mock_client):
+    from fake_jenkins import FakeJenkins
+
+    fake = FakeJenkins()
+    fake.install(mock_client)
+    return fake
