@@ -125,6 +125,9 @@ class LogReader:
     def _download(self, response, size: int) -> Iterator[bytes]:
         tmp = self._open_temp() if self._path is not None else None
         try:
+            if self._copy is not None:  # seed the temp file with the copy's text
+                self._copy.seek(HEADER_BYTES)
+                shutil.copyfileobj(self._copy, tmp)
             for chunk in response.iter_content(DOWNLOAD_BYTES):
                 if tmp is not None:
                     tmp.write(chunk)
@@ -145,13 +148,10 @@ class LogReader:
                 Path(tmp.name).unlink(missing_ok=True)
 
     def _open_temp(self):
-        """A temp file next to the copy, seeded with the copy's text."""
+        """A new temp file next to the copy, holding a placeholder header."""
         name = f"{self._path.stem}.tmp-{os.getpid()}-{secrets.token_hex(4)}"
         tmp = open(self._path.with_name(name), "xb")
-        tmp.write(_header(0, False))  # placeholder until the save
-        if self._copy is not None:
-            self._copy.seek(HEADER_BYTES)
-            shutil.copyfileobj(self._copy, tmp)
+        tmp.write(_header(0, False))
         return tmp
 
     def _save(self, tmp, raw: int, finished: bool) -> None:

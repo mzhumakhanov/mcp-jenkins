@@ -7,6 +7,7 @@ import os
 import jenkins
 import pytest
 
+from mcp_jenkins_client import log_text
 from mcp_jenkins_client.log_text import HEADER_BYTES, build_key, cache_dir, log_chunks
 
 
@@ -88,6 +89,20 @@ def test_longer_copy_on_disk_is_kept(fake):
         copy_path(fake).write_bytes(longer)  # another process saved further meanwhile
         assert first + b"".join(chunks) == fake.sends(fake.raw)
     assert copy_path(fake).read_bytes() == longer
+    assert list(cache_dir().glob("*.tmp-*")) == []
+
+
+def test_failed_seed_leaves_no_temp_file(fake, monkeypatch):
+    fake.running, fake.raw = True, b"a\nb\n"
+    read()
+    fake.raw += b"c\n"
+
+    def disk_full(*_):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(log_text.shutil, "copyfileobj", disk_full)
+    with pytest.raises(OSError):
+        read()
     assert list(cache_dir().glob("*.tmp-*")) == []
 
 
