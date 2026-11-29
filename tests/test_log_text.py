@@ -3,9 +3,11 @@
 
 import json
 import os
+import threading
 
 import jenkins
 import pytest
+import requests
 
 from mcp_jenkins_client import log_text
 from mcp_jenkins_client.log_text import HEADER_BYTES, build_key, cache_dir, log_chunks
@@ -80,14 +82,13 @@ def test_shrunken_log_restarts_from_zero(fake):
 
 
 def test_longer_copy_on_disk_is_kept(fake):
-    fake.raw, fake.chunk_size = b"a\nb\n", 2
+    fake.raw, fake.throttle = b"a\nb\n", threading.Event()
     longer = json.dumps({"v": 1, "kind": "exact", "raw": 6, "margin": 0, "finished": True})
     longer = longer.encode().ljust(HEADER_BYTES - 1) + b"\n" + fake.sends(b"a\nb\nc\n")
     with log_chunks("my-job", 1) as reader:
-        chunks = iter(reader)
-        first = next(chunks)
         copy_path(fake).write_bytes(longer)  # another process saved further meanwhile
-        assert first + b"".join(chunks) == fake.sends(fake.raw)
+        fake.throttle.set()
+        assert b"".join(reader) == fake.sends(fake.raw)
     assert copy_path(fake).read_bytes() == longer
     assert list(cache_dir().glob("*.tmp-*")) == []
 
@@ -96,13 +97,54 @@ def test_failed_seed_leaves_no_temp_file(fake, monkeypatch):
     fake.running, fake.raw = True, b"a\nb\n"
     read()
     fake.raw += b"c\n"
+    write = log_text._write_chunk
 
-    def disk_full(*_):
-        raise OSError(28, "No space left on device")
+    def disk_full_on_seed(fh, data):
+        if data == fake.sends(b"a\nb\n"):  # the copy's own text, written in when saving
+            raise OSError(28, "No space left on device")
+        write(fh, data)
 
-    monkeypatch.setattr(log_text.shutil, "copyfileobj", disk_full)
+    monkeypatch.setattr(log_text, "_write_chunk", disk_full_on_seed)
     with pytest.raises(OSError):
         read()
+    assert list(cache_dir().glob("*.tmp-*")) == []
+
+
+def test_broken_stream_closes_the_response_and_leaves_no_temp_file(fake):
+    fake.raw, fake.chunk_size, fake.fail_after = b"a\nb\n", 2, 2
+    with pytest.raises(requests.exceptions.ChunkedEncodingError):
+        read()
+    assert fake.closed == 1
+    assert list(cache_dir().iterdir()) == []
+
+
+def test_length_framed_response_is_saved(fake):
+    fake.raw, fake.framing = b"a\nb\n", "length"
+    assert read() == fake.sends(fake.raw)
+    assert header(copy_path(fake))["finished"] is True
+    assert fake.closed == 1
+
+
+def test_start_inside_the_downloaded_part_of_a_resume(fake):
+    fake.running, fake.raw = True, b"a\nb\n"
+    read()
+    fake.raw += b"c\nd\n"
+    assert read(start=7) == fake.sends(fake.raw)[7:]  # the copy holds 6 bytes
+    assert read(start=3) == fake.sends(fake.raw)[3:]  # straddles copy and download
+    assert fake.starts == [0, 4, 8]
+
+
+def test_poll_with_nothing_new_keeps_the_copy(fake):
+    fake.running, fake.raw = True, b"a\nb\n"
+    read()
+    inode = copy_path(fake).stat().st_ino
+    assert read() == fake.sends(fake.raw)
+    assert copy_path(fake).stat().st_ino == inode  # not rewritten
+    fake.running = False
+    assert read() == fake.sends(fake.raw)
+    assert header(copy_path(fake))["finished"] is True  # nothing new, but now complete
+    assert fake.starts == [0, 4, 4]
+    assert fake.closed == 3
     assert list(cache_dir().glob("*.tmp-*")) == []
 
 
