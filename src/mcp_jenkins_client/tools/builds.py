@@ -9,6 +9,7 @@ from collections import deque
 
 import requests as req_lib
 
+from mcp_jenkins_client.log_lines import utf8_boundary
 from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
 from mcp_jenkins_client.pagination import (
     build_url,
@@ -254,20 +255,6 @@ def get_build_info(job_name: str, build_number: int) -> str:
     return json.dumps(client.get_build_info(job_name, build_number))
 
 
-def _utf8_boundary(data: bytes, end: int) -> int:
-    """Move ``end`` back so it does not split a UTF-8 character (forward if that empties it)."""
-    if end >= len(data):
-        return len(data)
-    start = end
-    while start > 0 and end - start < 3 and (data[start] & 0xC0) == 0x80:
-        start -= 1  # back over continuation bytes to the lead byte
-    lead = data[start]
-    length = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2 if lead >= 0xC0 else 1
-    if start + length <= end:
-        return end  # the character before end is complete
-    return start if start > 0 else min(len(data), start + length)
-
-
 @tool()
 def get_build_console_output(job_name: str, build_number: int, offset: int = 0, limit: int = 10000) -> str:
     """Read a byte range of a build's console log.
@@ -297,7 +284,7 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
             "has_more": False,
             "note": "offset is past the end of the log",
         })
-    end = _utf8_boundary(data, min(limit, len(data)))
+    end = utf8_boundary(data, min(limit, len(data)))
     if 0 < end < len(data) and data[end - 1] == ord("\r") and data[end] == ord("\n"):
         # Keep a CRLF pair on one page; the CR may be one Jenkins added.
         end = end - 1 if end > 1 else end + 1
