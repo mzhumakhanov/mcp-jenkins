@@ -49,6 +49,7 @@ Set the following environment variables:
 | `JENKINS_API_TOKEN` | Yes | Jenkins API token |
 | `JENKINS_TIMEOUT` | No | Per-request HTTP timeout in seconds (default `60`) |
 | `JENKINS_LOG_CACHE_MB` | No | Disk cap for the [log cache](#log-cache) in MB (default `1024`); `0` turns the cache off |
+| `JENKINS_RETRIES` | No | Retries for transient failures — 502/503/504 responses and refused connections (default `3`); `0` disables |
 
 ### Claude Desktop / Claude Code
 

@@ -10,6 +10,10 @@ import anyio.from_thread
 import jenkins
 from mcp.server.fastmcp import FastMCP
 from mcp_jenkins_client.config import Settings
+from requests.adapters import HTTPAdapter
+from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTimeoutError
+from urllib3.util.retry import Retry
+from urllib3.util.util import reraise
 
 mcp = FastMCP("mcp-jenkins-client")
 
@@ -76,6 +80,42 @@ def tool():
 
     return decorator
 
+class TimeoutAwareRetry(Retry):
+    """Retry only failures where the request provably never reached Jenkins.
+
+    A read timeout means Jenkins may already be processing the request, and a
+    connect timeout is ambiguous; both are re-raised. NewConnectionError (a
+    ConnectTimeoutError subclass) means the connection was never established,
+    so retrying it is safe even for a POST.
+    """
+
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        if isinstance(error, ReadTimeoutError) or (
+            isinstance(error, ConnectTimeoutError) and not isinstance(error, NewConnectionError)
+        ):
+            raise reraise(type(error), error, _stacktrace)
+        return super().increment(
+            method=method, url=url, response=response, error=error, _pool=_pool, _stacktrace=_stacktrace
+        )
+
+
+def mount_adapter(client: jenkins.Jenkins, retries: int) -> None:
+    # python-jenkins mounts its own adapter on the bare "https" prefix, which
+    # requests' default "https://" adapter outranks; mount on the full prefixes.
+    adapter = HTTPAdapter(
+        pool_maxsize=40,
+        max_retries=TimeoutAwareRetry(
+            total=retries,
+            backoff_factor=0.5,
+            status_forcelist=(502, 503, 504),
+            respect_retry_after_header=False,
+            raise_on_status=False,
+        ),
+    )
+    client._session.mount("https://", adapter)
+    client._session.mount("http://", adapter)
+
+
 _jenkins_client: jenkins.Jenkins | None = None
 
 
@@ -83,12 +123,14 @@ def get_jenkins_client() -> jenkins.Jenkins:
     global _jenkins_client
     if _jenkins_client is None:
         settings = Settings()
-        _jenkins_client = jenkins.Jenkins(
+        client = jenkins.Jenkins(
             settings.jenkins_url,
             username=settings.jenkins_username,
             password=settings.jenkins_api_token,
             timeout=settings.jenkins_timeout,
         )
+        mount_adapter(client, settings.jenkins_retries)
+        _jenkins_client = client
     return _jenkins_client
 
 
