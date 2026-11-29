@@ -147,9 +147,11 @@ temp file and publishes its length under a lock with a condition variable.
   local text get it too; a reader arriving later starts a new download.
 - Readers report progress from the published length; the download thread has no
   MCP request of its own to report to.
-- A write failure mid-download (e.g. a full disk): each waiting reader continues
-  on its own uncached stream from byte 0, skipping to its position, and the cache
-  is off for the rest of the process.
+- A write failure mid-download (e.g. a full disk): the waiting readers get one
+  clear error ("log cache write failed; retry"), and the cache is off for the
+  rest of the process, so the retried call reads straight from Jenkins. (Chosen
+  over moving each reader to its own stream: one failed call in a rare case
+  instead of a second download path.)
 
 Separate MCP processes (separate Claude sessions) download independently; the
 atomic swap and the keep-the-longer-copy rule make that only slower, never wrong
