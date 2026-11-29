@@ -4,8 +4,11 @@
 """Live smoke test for mcp-jenkins-client against a real Jenkins server.
 
 The unit suite is entirely mock-based. This exercises the paths that can only
-fail against a real server: the progressive-log API, byte-offset exactness on
-CRLF logs, multibranch URL encoding, and the wfapi stage drill-down.
+fail against a real server: the progressive-log API, the local log copy (one
+download shared by parallel searches, later searches read it), search offsets
+that read back exactly on their line, multibranch URL encoding, and the wfapi
+stage drill-down. It uses a fresh temporary log cache, so the first search
+always downloads the log.
 
 STRICTLY READ-ONLY — never triggers, stops, cancels or deletes anything.
 Credentials come from a .mcp.json (or the environment) and are never printed.
@@ -24,9 +27,15 @@ Usage:
     python3 scripts/verify_live.py --mcp-json ~/some/project/.mcp.json --job ...
 """
 import argparse
+import atexit
 import json
 import os
+import shutil
 import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "src"))
@@ -84,8 +93,26 @@ def main():
                ("JENKINS_URL", "JENKINS_USERNAME", "JENKINS_API_TOKEN")):
         load_creds(args.mcp_json)
 
+    # A fresh log cache: the first search must download, and the user's cache stays untouched.
+    cache = tempfile.mkdtemp(prefix="mcp-jenkins-verify-")
+    atexit.register(shutil.rmtree, cache, ignore_errors=True)
+    os.environ["XDG_CACHE_HOME"] = cache
+
+    import requests
     from mcp_jenkins_client import pagination
+    from mcp_jenkins_client.server import get_jenkins_client
     from mcp_jenkins_client.tools import builds, jobs, system
+
+    # Count every request, to tell a download from a read of the local copy.
+    client = get_jenkins_client()
+    calls = []  # request URLs; list.append is thread-safe
+    send = client.jenkins_request
+
+    def counting(req, *args, **kwargs):
+        calls.append(req.url)
+        return send(req, *args, **kwargs)
+
+    client.jenkins_request = counting
 
     print(f"\nJenkins : {os.environ['JENKINS_URL']}")
     print(f"code    : {os.path.join(REPO, 'src')}\n" + "=" * 72)
@@ -118,54 +145,65 @@ def main():
 
     check("get_build_status (tree-scoped)", _status)
 
-    total = {}
-
     def _size():
-        _, size, _ = pagination.fetch_console_chunk(job, build_no, 0)
-        total["size"] = size
+        url = pagination.build_url(job, build_no, "logText/progressiveText")
+        request = requests.Request("GET", url, params={"start": 0})
+        with closing(client.jenkins_request(request, stream=True)) as response:  # headers only
+            size = int(response.headers["X-Text-Size"])
         assert size > 0, "X-Text-Size reported 0 — empty log, or header missing"
         return f"log is {size:,} bytes"
 
     check("progressiveText reports X-Text-Size", _size)
 
-    def _tail():
-        size = total.get("size", 0)
-        start = max(0, size - 5000)
-        data, _, _ = pagination.fetch_console_chunk(job, build_no, start)
-        assert len(data) <= 20000, (
-            f"tail read from byte {start:,} returned {len(data):,} bytes — the server "
-            "is still sending the whole log, so progressiveText is not being honored"
-        )
-        return f"read from {start:,} returned {len(data):,} bytes (log is {size:,})"
+    def log_requests(urls):
+        return sum(url.endswith("/logText/progressiveText") for url in urls)
 
-    check("tail read transfers only the tail", _tail)
+    def timed_search():
+        """A search reading the whole log: its result and seconds."""
+        began = time.monotonic()
+        res = json.loads(builds.search_build_console(
+            job, build_no, args.pattern, context_lines=1, max_matches=5, count_all=True))
+        return res, time.monotonic() - began
 
     found = {}
 
-    def _search():
-        res = json.loads(builds.search_build_console(
-            job, build_no, args.pattern, context_lines=1, max_matches=5))
+    def _first():
+        before = len(calls)
+        with ThreadPoolExecutor(2) as pool:
+            runs = [f.result() for f in [pool.submit(timed_search) for _ in range(2)]]
+        n = log_requests(calls[before:])
+        res = runs[0][0]
         found.update(res)
-        return f"{res['total_matches']} matches over {res['lines_scanned']:,} lines"
+        assert n == 1, f"{n} progressiveText requests; the log should be downloaded once"
+        assert runs[1][0]["matches"] == res["matches"], "the two searches disagree"
+        return (f"1 progressiveText request, {max(s for _, s in runs):.1f} s; "
+                f"{res['total_matches']} matches over {res['lines_scanned']:,} lines")
 
-    check("search_build_console", _search)
+    check("first search: two in parallel download the log once", _first)
+
+    def _second():
+        before = len(calls)
+        res, secs = timed_search()
+        urls = calls[before:]
+        assert (len(urls), log_requests(urls)) == (1, 0), (
+            f"{len(urls)} requests, {log_requests(urls)} progressiveText; "
+            "expected only the key request")
+        assert res["matches"] == found.get("matches"), "results differ from the first search"
+        return f"1 request (the key), no progressiveText, {secs:.1f} s"
+
+    check("second search reads the local copy", _second)
 
     def _roundtrip():
         matches = found.get("matches") or []
         assert matches, "no matches to round-trip (try a different --pattern)"
-        m = matches[0]
-        exact = found.get("offsets_exact", True)
-        slack = m.get("offset_slack", 0)  # how early the offset may land; never late
-        chunk = json.loads(builds.get_build_console_output(
-            job, build_no, offset=m["byte_offset"], limit=len(m["line"]) + slack + 50))
-        at = chunk["output"].find(m["line"])
-        assert 0 <= at <= slack, (
-            f"byte_offset {m['byte_offset']} did not land on the matched line "
-            f"(offsets_exact={exact})\n"
-            f"          expected {m['line'][:60]!r}\n          got      {chunk['output'][:60]!r}"
-        )
-        how = "exactly on" if at == 0 else f"{at} bytes before"
-        return f"offset {m['byte_offset']:,} lands {how} the matched line (offsets_exact={exact})"
+        for m in matches:
+            chunk = json.loads(builds.get_build_console_output(
+                job, build_no, offset=m["byte_offset"], limit=len(m["line"].encode()) + 2))
+            assert chunk["output"].startswith(m["line"]), (
+                f"byte_offset {m['byte_offset']} did not land on the matched line\n"
+                f"          expected {m['line'][:60]!r}\n          got      {chunk['output'][:60]!r}"
+            )
+        return f"{len(matches)} offsets land exactly on their lines"
 
     check("search byte_offset round-trips", _roundtrip)
 

@@ -5,30 +5,19 @@ import base64
 import json
 import re
 import time
-from collections import deque
 
 import requests as req_lib
 
+from mcp_jenkins_client import log_search
 from mcp_jenkins_client.log_lines import utf8_boundary
+from mcp_jenkins_client.log_text import log_chunks
 from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
-from mcp_jenkins_client.pagination import (
-    build_url,
-    fetch_console_chunk,
-    iter_console_lines,
-    job_url,
-    log_position_slack,
-    log_positions_exact,
-    to_log_position,
-)
+from mcp_jenkins_client.pagination import build_url, job_url
 
 # A single tool result larger than this reliably blows the MCP client's token
 # cap, which drops the whole payload. Clamp rather than emit something unusable.
 CONSOLE_MAX_BYTES = 100_000
-SEARCH_CHAR_BUDGET = 200_000
-MAX_LINE_CHARS = 2_000
 WAIT_MAX_SECONDS = 3600
-# How often search_build_console tells the client it is still scanning.
-PROGRESS_EVERY_LINES = 100_000
 FAILED_STATUSES = ("FAILED", "UNSTABLE", "ABORTED")
 
 
@@ -263,44 +252,33 @@ def get_build_console_output(job_name: str, build_number: int, offset: int = 0, 
     search_build_console instead of scanning with offsets — and when a pipeline
     stage failed, get_failed_stage_log is narrower still.
 
-    limit is capped at 100000 bytes; paginate with next_offset from the response.
-    offset and next_offset are positions in Jenkins' raw log, so the text returned
-    can be longer than next_offset - offset (Jenkins sends LF line ends as CRLF).
-    A page never ends inside a CRLF pair or a multi-byte character.
+    offset and next_offset are byte positions in the returned text: a search
+    match's byte_offset reads back exactly at its line. limit is capped at 100000
+    bytes; paginate with next_offset. A page never splits a character. total_size
+    is the text length known so far; has_more stays true while the build runs.
+    Reading at offset N first downloads the log up to N (once; later calls read
+    the local copy).
     """
     offset = max(0, int(offset))
     requested = max(1, int(limit))
     limit = min(requested, CONSOLE_MAX_BYTES)
 
-    data, total_size, _ = fetch_console_chunk(job_name, build_number, offset)
-    if offset > total_size:
-        # Jenkins restarts from byte 0 when start is past the end; don't hand back the log head.
-        # (Known only after the response arrives, so the whole log was downloaded for this.)
-        return json.dumps({
-            "output": "",
-            "offset": offset,
-            "next_offset": total_size,
-            "total_size": total_size,
-            "has_more": False,
-            "note": "offset is past the end of the log",
-        })
-    end = utf8_boundary(data, min(limit, len(data)))
-    if 0 < end < len(data) and data[end - 1] == ord("\r") and data[end] == ord("\n"):
-        # Keep a CRLF pair on one page; the CR may be one Jenkins added.
-        end = end - 1 if end > 1 else end + 1
-    window = data[:end]
-    # offset/next_offset are raw log positions; the text Jenkins sends is longer.
-    # This needs len(data) of the WHOLE tail (fetch_console_chunk reads to the end):
-    # a future "fetch only limit bytes" change must also change this conversion.
-    next_offset = offset + to_log_position(
-        len(window), window.count(b"\r\n"), len(data), total_size - offset)
+    data = bytearray()
+    with log_chunks(job_name, build_number, offset) as reader:
+        for chunk in reader:
+            data += chunk
+            if len(data) >= limit + 4:  # enough to see the whole character at the cut
+                break
+        length, finished = reader.length, reader.finished
+    window = bytes(data[:utf8_boundary(data, limit)])
+    next_offset = offset + len(window)
 
     result = {
         "output": window.decode("utf-8", "replace"),
         "offset": offset,
         "next_offset": next_offset,
-        "total_size": total_size,
-        "has_more": next_offset < total_size,
+        "total_size": length,
+        "has_more": next_offset < length or not finished,
     }
     if requested > CONSOLE_MAX_BYTES:
         result["note"] = (
@@ -318,90 +296,34 @@ def search_build_console(
     context_lines: int = 2,
     max_matches: int = 50,
     ignore_case: bool = True,
+    from_offset: int = 0,
+    count_all: bool = False,
 ) -> str:
     """Search a build's console log with a regex and return matching lines with context.
 
-    Streams the log server-side, so this works on multi-hundred-MB logs that are
-    impractical to page through with get_build_console_output. Each match reports
-    its line number and byte offset — feed that offset back to
-    get_build_console_output to read around it. An offset is never after its
-    line; it may sit up to offset_slack bytes before it (0 unless the log mixes
-    Windows and Linux line endings, when it can reach thousands of bytes), so
-    read with limit >= offset_slack + the length you need.
+    Works on multi-hundred-MB logs that are impractical to page through with
+    get_build_console_output. Each match reports its line number and byte_offset;
+    get_build_console_output(offset=byte_offset) reads back exactly at that line.
+    The log is downloaded once and kept locally, so repeated searches are fast.
 
-    Scans the whole log once even after max_matches is reached, so total_matches
-    is an exact count; on a very large log expect one full read. Prefer
-    get_failed_stage_log when you already know a pipeline stage failed.
+    Stops after max_matches matches (and their context) unless count_all=true, so
+    total_matches is a lower bound unless scanned_all is true. For the next batch,
+    pass next_offset as from_offset: paging that way returns every match once.
+    Prefer get_failed_stage_log when you already know a pipeline stage failed.
 
     Args:
         pattern: Python regex (re.search) matched per line, e.g. 'error|FAILED|Traceback'
         context_lines: Lines of context on each side of a match (0-20, default 2)
         max_matches: Maximum matches to return (1-200, default 50)
         ignore_case: Case-insensitive matching (default True)
+        from_offset: Match only lines starting at or after this byte offset (default 0)
+        count_all: Read the whole log for an exact total_matches (default False)
     """
-    regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-    context_lines = max(0, min(int(context_lines), 20))
-    max_matches = max(1, min(int(max_matches), 200))
-
-    # Context lines are clipped exactly like matched lines. A single 400 KB line
-    # (base64 blob, `set -x` dump) would otherwise land in `before`/`after`
-    # untruncated and blow the response the caller can actually accept.
-    before: deque = deque(maxlen=context_lines)
-    matches: list[dict] = []
-    pending: list[dict] = []
-    total_matches = 0
-    used_chars = 0
-    lines_scanned = 0
-    stats: dict = {}
-
-    for lineno, sent_offset, line, crlf_before in iter_console_lines(
-        job_name, build_number, stats=stats
-    ):
-        lines_scanned = lineno
-        if lineno % PROGRESS_EVERY_LINES == 0:
-            report_progress(lineno, None, f"scanned {lineno} lines, {total_matches} matches")
-        clipped = line[:MAX_LINE_CHARS]
-
-        for entry in list(pending):
-            entry["after"].append(clipped)
-            used_chars += len(clipped)
-            if len(entry["after"]) >= context_lines:
-                pending.remove(entry)
-
-        if regex.search(line):
-            total_matches += 1
-            if len(matches) < max_matches and used_chars < SEARCH_CHAR_BUDGET:
-                entry = {
-                    "line_number": lineno,
-                    "byte_offset": (sent_offset, crlf_before),  # resolved after the scan
-                    "line": clipped,
-                    "before": list(before),
-                    "after": [],
-                }
-                used_chars += len(clipped) + sum(len(x) for x in entry["before"])
-                matches.append(entry)
-                if context_lines:
-                    pending.append(entry)
-
-        before.append(clipped)
-
-    # Raw log positions need the totals, known only once the whole log is read.
-    totals = (stats["sent_total"], stats["raw_total"])
-    for entry in matches:
-        sent_offset, crlf_before = entry["byte_offset"]
-        entry["byte_offset"] = to_log_position(sent_offset, crlf_before, *totals)
-        entry["offset_slack"] = log_position_slack(crlf_before, *totals, stats["crlf_total"])
-
-    return json.dumps({
-        "matches": matches,
-        "offsets_exact": log_positions_exact(
-            stats["sent_total"], stats["raw_total"], stats["crlf_total"]),
-        "returned": len(matches),
-        "total_matches": total_matches,
-        "truncated": total_matches > len(matches),
-        "lines_scanned": lines_scanned,
-        "pattern": pattern,
-    })
+    return json.dumps(log_search.search(
+        job_name, build_number, pattern, context_lines=context_lines,
+        max_matches=max_matches, ignore_case=ignore_case, from_offset=from_offset,
+        count_all=count_all,
+    ))
 
 
 @tool()

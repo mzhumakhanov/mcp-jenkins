@@ -29,8 +29,9 @@ def report_progress(progress: float, total: float | None = None, message: str | 
     """Send an MCP progress notification for the tool call running in this thread.
 
     Long calls that stay silent look dead to the client, which aborts them.
-    A no-op when the tool was called directly (tests, scripts) or the client
-    sent no progress token.
+    A value not larger than the last one sent for this call is skipped. A no-op
+    when the tool was called directly (tests, scripts) or the client sent no
+    progress token.
     """
     send = _progress_sender.get()
     if send is not None:
@@ -49,8 +50,13 @@ def tool():
         @functools.wraps(fn)  # FastMCP reads the signature through __wrapped__
         async def run_in_thread(**kwargs):
             ctx = mcp.get_context()
+            last = None  # MCP progress must increase; one call may report from two places
 
             def send(progress, total, message):
+                nonlocal last
+                if last is not None and progress <= last:
+                    return
+                last = progress
                 try:
                     anyio.from_thread.run(ctx.report_progress, progress, total, message)
                 except Exception:

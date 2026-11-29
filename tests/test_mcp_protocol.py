@@ -17,7 +17,7 @@ from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 
 import mcp_jenkins_client.tools  # noqa: F401  (registers every tool)
-from mcp_jenkins_client.server import mcp
+from mcp_jenkins_client.server import mcp, report_progress, tool
 
 
 def test_blocking_tool_does_not_stall_other_calls(mock_client):
@@ -106,19 +106,40 @@ def test_wait_for_queue_item_reports_why_it_is_waiting(mock_client):
     assert any("next available executor" in (msg or "") for _, _, msg in progress)
 
 
-def test_search_build_console_reports_progress_on_large_logs(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    body = b"just a line\n" * 300_000
-    stream = MagicMock()
-    stream.iter_content.side_effect = lambda chunk_size=None: (
-        body[i : i + 65536] for i in range(0, len(body), 65536)
-    )
-    mock_client.jenkins_request.return_value = stream
+def test_search_build_console_reports_progress_on_large_logs(fake):
+    fake.raw = b"just a line\n" * 300_000
     _, progress = _call_collecting_progress(
         "search_build_console",
         {"job_name": "my-job", "build_number": 1, "pattern": "never-matches"},
     )
     assert progress, "no progress sent while scanning a 300k-line log"
+
+
+def test_progress_only_ever_increases():
+    """MCP progress must increase; one call reports both download and scan positions."""
+    @tool()
+    def progress_probe() -> str:
+        for value in (1, 1, 3, 2, 5):
+            report_progress(value)
+        return "ok"
+
+    try:
+        _, progress = _call_collecting_progress("progress_probe", {})
+    finally:
+        mcp.remove_tool("progress_probe")
+    assert [value for value, _, _ in progress] == [1, 3, 5]
+
+
+def test_search_through_the_mcp_protocol(fake):
+    fake.raw = b"ERROR: one\nok\nERROR: two\n"
+    result, _ = _call_collecting_progress(
+        "search_build_console",
+        {"job_name": "my-job", "build_number": 1, "pattern": "error",
+         "from_offset": 1, "count_all": True},
+    )
+    found = json.loads(result.content[0].text)
+    assert [m["line_number"] for m in found["matches"]] == [3]
+    assert found["scanned_all"] is True
 
 
 def test_server_reports_its_own_version(monkeypatch):
