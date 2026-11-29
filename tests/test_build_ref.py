@@ -9,7 +9,13 @@ import jenkins
 import pytest
 
 from mcp_jenkins_client.build_ref import ALIASES, resolve_build_number
-from mcp_jenkins_client.tools.builds import get_build_status, search_build_console
+from mcp_jenkins_client.tools.builds import (
+    get_build_env_vars,
+    get_build_status,
+    get_build_stages,
+    get_build_test_report,
+    search_build_console,
+)
 
 
 def json_response(payload: dict):
@@ -69,6 +75,20 @@ def test_get_build_status_with_a_number_adds_nothing(mock_client):
     result = json.loads(get_build_status(job_name="my-job", build_number=42))
     assert "build_number" not in result
     assert mock_client.jenkins_request.call_count == 1
+
+
+@pytest.mark.parametrize("tool, method", [
+    (get_build_env_vars, "get_build_env_vars"),
+    (get_build_test_report, "get_build_test_report"),
+    (get_build_stages, "get_build_stages"),
+])
+def test_alias_with_a_none_response_passes_through(mock_client, tool, method):
+    """python-jenkins returns None for workflow env vars, a missing test report
+    and non-pipeline stages; an alias must not turn that into a crash."""
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.return_value = json_response({"number": 7, "timestamp": 123})
+    getattr(mock_client, method).return_value = None
+    assert tool(job_name="my-job", build_number="lastBuild") == "null"
 
 
 def test_search_with_an_alias_skips_the_stores_key_request(fake, mock_client):

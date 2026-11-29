@@ -9,7 +9,7 @@ import time
 import requests as req_lib
 
 from mcp_jenkins_client import log_search
-from mcp_jenkins_client.build_ref import resolve_build_number
+from mcp_jenkins_client.build_ref import resolve_build_number, with_build_number
 from mcp_jenkins_client.log_lines import utf8_boundary
 from mcp_jenkins_client.log_text import log_chunks
 from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
@@ -199,9 +199,7 @@ def get_build_status(job_name: str, build_number: int | str) -> str:
     """
     build_number, timestamp = resolve_build_number(job_name, build_number)
     status = _fetch_status(job_name, build_number)
-    if timestamp is not None:
-        status.setdefault("build_number", build_number)
-    return json.dumps(status)
+    return json.dumps(with_build_number(status, build_number, timestamp))
 
 
 @tool()
@@ -228,10 +226,8 @@ def wait_for_build(
 
     polls = 0
     while True:
-        status = _fetch_status(job_name, build_number)
+        status = with_build_number(_fetch_status(job_name, build_number), build_number, timestamp)
         polls += 1
-        if timestamp is not None:
-            status.setdefault("build_number", build_number)
         if not status.get("building", False):
             return json.dumps({**status, "timed_out": False, "polls": polls})
 
@@ -255,9 +251,7 @@ def get_build_info(job_name: str, build_number: int | str) -> str:
     build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     info = client.get_build_info(job_name, build_number)
-    if timestamp is not None:
-        info.setdefault("build_number", build_number)
-    return json.dumps(info)
+    return json.dumps(with_build_number(info, build_number, timestamp))
 
 
 @tool()
@@ -302,9 +296,7 @@ def get_build_console_output(job_name: str, build_number: int | str, offset: int
             f"limit {requested} capped to {CONSOLE_MAX_BYTES} bytes; "
             "use search_build_console to locate relevant sections"
         )
-    if timestamp is not None:
-        result.setdefault("build_number", build_number)
-    return json.dumps(result)
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
@@ -344,9 +336,7 @@ def search_build_console(
         max_matches=max_matches, ignore_case=ignore_case, from_offset=from_offset,
         count_all=count_all, timestamp=timestamp,
     )
-    if timestamp is not None:
-        result.setdefault("build_number", build_number)
-    return json.dumps(result)
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
@@ -355,9 +345,7 @@ def get_build_env_vars(job_name: str, build_number: int | str) -> str:
     build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     env = client.get_build_env_vars(job_name, build_number)
-    if timestamp is not None:
-        env.setdefault("build_number", build_number)
-    return json.dumps(env)
+    return json.dumps(with_build_number(env, build_number, timestamp))
 
 
 @tool()
@@ -366,9 +354,7 @@ def get_build_test_report(job_name: str, build_number: int | str) -> str:
     build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     report = client.get_build_test_report(job_name, build_number)
-    if timestamp is not None:
-        report.setdefault("build_number", build_number)
-    return json.dumps(report)
+    return json.dumps(with_build_number(report, build_number, timestamp))
 
 
 def _strip_links(obj):
@@ -390,8 +376,7 @@ def get_build_stages(job_name: str, build_number: int | str, include_links: bool
     build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     stages = client.get_build_stages(job_name, build_number)
-    if timestamp is not None:
-        stages.setdefault("build_number", build_number)
+    stages = with_build_number(stages, build_number, timestamp)
     return json.dumps(stages if include_links else _strip_links(stages))
 
 
@@ -465,9 +450,7 @@ def get_stage_log(
         "has_more": offset + len(window) < len(text),
         "steps": steps,
     }
-    if timestamp is not None:
-        result.setdefault("build_number", build_number)
-    return json.dumps(result)
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
@@ -509,9 +492,7 @@ def get_failed_stage_log(job_name: str, build_number: int | str, limit: int = 10
             "truncated_from_start": offset > 0,
             "steps": steps,
         }
-    if timestamp is not None:
-        result.setdefault("build_number", build_number)
-    return json.dumps(result)
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
@@ -531,9 +512,7 @@ def stop_build(job_name: str, build_number: int | str) -> str:
                 req_lib.Request("POST", build_url(job_name, build_number, endpoint))
             )
             result = {"result": True, "endpoint": endpoint, "attempts": attempts}
-            if timestamp is not None:
-                result.setdefault("build_number", build_number)
-            return json.dumps(result)
+            return json.dumps(with_build_number(result, build_number, timestamp))
         except Exception as exc:
             attempts.append({"endpoint": endpoint, "error": str(exc)[:300]})
 
@@ -545,9 +524,7 @@ def stop_build(job_name: str, build_number: int | str) -> str:
             "curl -X POST -u USER:TOKEN <build-url>/stop"
         ),
     }
-    if timestamp is not None:
-        result.setdefault("build_number", build_number)
-    return json.dumps(result)
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
@@ -573,9 +550,7 @@ def get_build_artifact(job_name: str, build_number: int | str, artifact_path: st
             "encoding": "base64",
             "content": base64.b64encode(response.content).decode("ascii"),
         }
-        if timestamp is not None:
-            result.setdefault("build_number", build_number)
-        return json.dumps(result)
+        return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()

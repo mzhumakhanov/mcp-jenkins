@@ -37,3 +37,14 @@ def resolve_build_number(job_name: str, build_number: int | str) -> tuple[int, i
     raise ValueError(
         f"build_number must be digits or one of {', '.join(ALIASES)}; got {build_number!r}"
     )
+
+
+def with_build_number(result: dict | None, build_number: int, timestamp: int | None) -> dict | None:
+    """Stamp the resolved number onto a JSON-object response when an alias was used.
+
+    A None response (workflow env vars, a missing test report, non-pipeline stages)
+    is not a JSON object and passes through unchanged.
+    """
+    if timestamp is not None and isinstance(result, dict):
+        result.setdefault("build_number", build_number)
+    return result
