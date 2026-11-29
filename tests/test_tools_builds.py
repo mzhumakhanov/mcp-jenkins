@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: MIT
 
 import json
-import re
 from urllib.parse import urlsplit
 
 import jenkins
@@ -28,25 +27,6 @@ from mcp_jenkins_client.tools.builds import (
     get_build_artifact,
     get_running_builds,
 )
-
-
-def console_response(body: bytes, total: int | None = None, more: bool = False):
-    """Mock a /logText/progressiveText response."""
-    resp = MagicMock()
-    resp.content = body
-    resp.headers = {
-        "X-Text-Size": str(total if total is not None else len(body)),
-        "X-More-Data": "true" if more else "false",
-    }
-    return resp
-
-
-def stream_response(body: bytes, chunk: int = 8):
-    resp = MagicMock()
-    resp.iter_content.side_effect = lambda chunk_size=None: (
-        body[i : i + chunk] for i in range(0, len(body), chunk)
-    )
-    return resp
 
 
 def json_response(payload: dict):
@@ -269,375 +249,109 @@ def test_wait_for_build_times_out(mock_client):
     assert "call wait_for_build again" in result["note"]
 
 
-# --- console output --------------------------------------------------------
-
-
-def test_get_build_console_output(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = console_response(b"line1\nline2\nline3\n")
-    result = json.loads(get_build_console_output(job_name="my-job", build_number=1))
-    assert "line1" in result["output"]
-    assert result["offset"] == 0
-    assert result["total_size"] == 18
-
-
-def test_get_build_console_output_uses_progressive_api(mock_client):
-    """Regression: /consoleText re-downloads the whole log on every windowed read."""
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = console_response(b"tail", total=1_000_000)
-    get_build_console_output(job_name="my-job", build_number=1, offset=999_996)
-    req = mock_client.jenkins_request.call_args[0][0]
-    assert "logText/progressiveText" in req.url
-    assert req.params["start"] == 999_996
-    mock_client.get_build_console_output.assert_not_called()
-
-
-def test_get_build_console_output_with_limit(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = console_response(b"a" * 500)
-    result = json.loads(
-        get_build_console_output(job_name="my-job", build_number=1, limit=100)
-    )
-    assert len(result["output"]) == 100
-    assert result["has_more"] is True
-
-
-def test_get_build_console_output_clamps_oversized_limit(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = console_response(b"a" * 200_000)
-    result = json.loads(
-        get_build_console_output(job_name="my-job", build_number=1, limit=500_000)
-    )
-    assert len(result["output"]) == 100_000
-    assert "capped" in result["note"]
-
-
-def test_get_build_console_output_reports_total_from_header(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = console_response(
-        b"0123456789", total=162_880_000, more=True
-    )
-    result = json.loads(
-        get_build_console_output(job_name="my-job", build_number=1, offset=5, limit=3)
-    )
-    assert result["output"] == "012"
-    assert result["next_offset"] == 8
-    assert result["total_size"] == 162_880_000
-    assert result["has_more"] is True
-
-
-# --- console search --------------------------------------------------------
-
-
-LOG = (
-    b"starting build\n"
-    b"step one ok\n"
-    b"ERROR: could not find module\n"
-    b"stack line a\n"
-    b"stack line b\n"
-    b"step two ok\n"
-    b"error: second failure\n"
-    b"done\n"
-)
-
-
-def test_search_build_console_finds_matches_with_context(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(LOG)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="error")
-    )
-    assert result["total_matches"] == 2
-    first = result["matches"][0]
-    assert first["line_number"] == 3
-    assert first["line"] == "ERROR: could not find module"
-    assert first["before"] == ["starting build", "step one ok"]
-    assert first["after"] == ["stack line a", "stack line b"]
-
-
-def test_search_build_console_byte_offsets_are_exact(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(LOG)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="^ERROR",
-                             ignore_case=False, context_lines=0)
-    )
-    offset = result["matches"][0]["byte_offset"]
-    assert LOG[offset:offset + 5] == b"ERROR"
-
-
-def test_search_build_console_handles_crlf(mock_client):
-    """Windows agents emit CRLF; offsets must still line up."""
-    body = b"alpha\r\nERROR here\r\nomega\r\n"
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(body)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="ERROR",
-                             context_lines=0)
-    )
-    match = result["matches"][0]
-    assert match["line"] == "ERROR here"
-    assert body[match["byte_offset"]:match["byte_offset"] + 5] == b"ERROR"
-
-
-# --- Jenkins log positions ---------------------------------------------------
+# --- console output and search ---------------------------------------------
 #
-# /logText/progressiveText sends every lone LF as CRLF, but its start= parameter
-# and X-Text-Size count bytes of the raw log. Offsets the tools hand out must be
-# raw positions, or a search hit fed to get_build_console_output lands thousands
-# of bytes late (one byte per earlier line) and paging skips text.
+# Offsets are positions in the text the tools return, so a search hit read back
+# lands exactly on its line whatever Jenkins did to the raw log (CRLF, invalid
+# bytes, a non-UTF-8 build charset).
 
 
-def jenkins_sends(raw: bytes) -> bytes:
-    return re.sub(rb"(?<!\r)\n", b"\r\n", raw)
+def window(**kwargs):
+    return json.loads(get_build_console_output(job_name="my-job", build_number=1, **kwargs))
 
 
-def fake_progressive_text(raw: bytes):
-    """Serve progressiveText like Jenkins: normalized text, raw positions, restart past the end."""
-    def respond(req, **kwargs):
-        start = int(req.params["start"])
-        if start > len(raw):
-            start = 0
-        body = jenkins_sends(raw[start:])
-        resp = MagicMock()
-        resp.content = body
-        resp.headers = {"X-Text-Size": str(len(raw))}
-        resp.iter_content.side_effect = lambda chunk_size=None: (
-            body[i : i + 5] for i in range(0, len(body), 5)
-        )
-        return resp
-    return respond
+def find(pattern, **kwargs):
+    return json.loads(search_build_console(job_name="my-job", build_number=1, pattern=pattern, **kwargs))
 
 
-def _read_all_pages(raw: bytes, limit: int) -> list[bytes]:
+EXACT_LOGS = {  # (raw log, build charset)
+    "lf": (b"Started by user\nERROR: one\nbuild \xe2\x86\x92 \xe2\x9c\x93\nERROR: two \xe2\x9c\x93\nFinished\n",
+           "utf-8"),
+    "crlf": (b"Started by user\r\nERROR: one\r\nbuilding\r\nERROR: two\r\nFinished\r\n", "utf-8"),
+    "mixed": (b"Started\r\ngit progress\r\nERROR: one\nbuilding\r\nERROR: two\nFinished\n", "utf-8"),
+    "invalid": (b"Started \xff\x80\nERROR: one \xff\x80\nbuilding\nERROR: two\nFinished\n", "utf-8"),
+    "cp1251": ("Сборка\nERROR: ошибка один\nготово\nERROR: два\nFinished\n".encode("cp1251"), "cp1251"),
+}
+
+
+@pytest.mark.parametrize("raw, charset", EXACT_LOGS.values(), ids=EXACT_LOGS)
+def test_hit_reads_back_exactly_on_its_line(fake, raw, charset):
+    fake.raw, fake.charset = raw, charset
+    result = find("error", context_lines=0)
+    assert result["returned"] == 2
+    for m in result["matches"]:
+        page = window(offset=m["byte_offset"], limit=len(m["line"].encode()) + 2)
+        assert page["output"].startswith(m["line"])
+
+
+@pytest.mark.parametrize("raw, charset", EXACT_LOGS.values(), ids=EXACT_LOGS)
+def test_paging_joins_back_into_the_full_text(fake, raw, charset):
+    fake.raw, fake.charset = raw, charset
     pages, offset = [], 0
     for _ in range(1000):
-        page = json.loads(get_build_console_output(
-            job_name="my-job", build_number=1, offset=offset, limit=limit))
-        pages.append(page["output"].encode())
-        if not page["has_more"]:
-            return pages
-        offset = page["next_offset"]
-    raise AssertionError("paging never finished")
-
-
-LF_LOG = b"Started by user\nfetching sources\nbuilding\nERROR: link failed\nFinished: FAILURE\n"
-MIXED_LOG = b"Started\r\ngit progress\r\nbuilding\nERROR: link failed\nFinished: FAILURE\n"
-
-
-def test_search_byte_offset_is_a_jenkins_log_position(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
-    result = json.loads(search_build_console(
-        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))
-    assert result["matches"][0]["byte_offset"] == LF_LOG.index(b"ERROR")
-    assert result["matches"][0]["offset_slack"] == 0
-    assert result["offsets_exact"] is True
-
-
-def test_search_hit_reads_back_at_the_matched_line(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
-    hit = json.loads(search_build_console(
-        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))["matches"][0]
-    window = json.loads(get_build_console_output(
-        job_name="my-job", build_number=1, offset=hit["byte_offset"], limit=200))
-    assert window["output"].startswith(hit["line"])
-
-
-def test_search_offset_errs_early_when_line_endings_mix(mock_client):
-    """A raw CRLF and a converted LF look the same, so never point past the line."""
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(MIXED_LOG)
-    result = json.loads(search_build_console(
-        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))
-    true_offset = MIXED_LOG.index(b"ERROR")
-    raw_crlf_lines = MIXED_LOG.count(b"\r\n")
-    assert true_offset - raw_crlf_lines <= result["matches"][0]["byte_offset"] <= true_offset
-    assert result["offsets_exact"] is False
-
-
-# A Windows agent's CRLF lines followed by a Linux controller's [Pipeline] LF lines:
-# the error is bounded by the rarer style's line count, not "a few bytes".
-WINDOWS_THEN_PIPELINE_LOG = (
-    b"".join(b"win step %02d\r\n" % i for i in range(20))
-    + b"".join(b"[Pipeline] x %02d\n" % i for i in range(10))
-    + b"ERROR: link failed\n"
-    + b"".join(b"[Pipeline] y %02d\n" % i for i in range(10))
-)
-
-
-def test_search_reports_how_early_a_mixed_log_offset_can_be(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(WINDOWS_THEN_PIPELINE_LOG)
-    hit = json.loads(search_build_console(
-        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))["matches"][0]
-    early_by = WINDOWS_THEN_PIPELINE_LOG.index(b"ERROR") - hit["byte_offset"]
-    assert 0 < early_by <= hit["offset_slack"]
-    window = json.loads(get_build_console_output(
-        job_name="my-job", build_number=1, offset=hit["byte_offset"],
-        limit=hit["offset_slack"] + len(hit["line"]) + 2))
-    assert hit["line"] in window["output"]
-
-
-def test_console_pages_join_back_into_the_whole_log(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
-    pages = _read_all_pages(LF_LOG, limit=7)  # small pages split CRLF pairs too
-    assert b"".join(pages) == jenkins_sends(LF_LOG)
-
-
-def test_console_pages_never_skip_text_when_line_endings_mix(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(MIXED_LOG)
-    full = jenkins_sends(MIXED_LOG)
-    covered = 0
-    for page in _read_all_pages(MIXED_LOG, limit=7):
-        start = full.find(page, max(0, covered - len(page)))
-        assert 0 <= start <= covered, f"text skipped before {page!r}"
-        covered = max(covered, start + len(page))
-    assert covered == len(full)
-
-
-def test_console_pages_never_split_a_multibyte_character(mock_client):
-    """A cut inside a UTF-8 sequence showed U+FFFD on both pages and the character on neither."""
-    raw = "build → готово ✓\n".encode() * 3
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
-    pages = _read_all_pages(raw, limit=4)
-    text = "".join(p.decode() for p in pages)
-    assert "\ufffd" not in text
-    assert text == jenkins_sends(raw).decode()
-
-
-def _true_raw_length(raw: bytes, offset: int, page: bytes) -> int:
-    """Smallest raw span starting at offset that Jenkins would send as `page` (or longer)."""
-    for n in range(len(page) + 1):
-        if len(jenkins_sends(raw[offset:offset + n])) >= len(page):
-            return n
-    return len(page)
-
-
-def test_console_next_offset_never_passes_the_page_in_raw_positions(mock_client):
-    """Stronger than text matching: compare raw positions directly."""
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(MIXED_LOG)
-    offset = 0
-    while True:
-        page = json.loads(get_build_console_output(
-            job_name="my-job", build_number=1, offset=offset, limit=5))
-        consumed = _true_raw_length(MIXED_LOG, offset, page["output"].encode())
-        assert offset < page["next_offset"] <= offset + consumed
+        page = window(offset=offset, limit=7)
+        pages.append(page["output"])
         if not page["has_more"]:
             break
         offset = page["next_offset"]
+    assert "".join(pages) == fake.sends(fake.raw).decode("utf-8", "replace")
 
 
-def test_console_offset_at_the_end_is_empty(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
-    page = json.loads(get_build_console_output(
-        job_name="my-job", build_number=1, offset=len(LF_LOG)))
-    assert (page["output"], page["next_offset"], page["has_more"]) == ("", len(LF_LOG), False)
+def test_window_with_limit(fake):
+    fake.raw = b"a" * 500
+    page = window(limit=100)
+    assert (len(page["output"]), page["next_offset"], page["total_size"]) == (100, 100, 500)
+    assert page["has_more"] is True
 
 
-def test_console_limit_one_keeps_a_crlf_pair_together_and_advances(mock_client):
-    raw = b"a\nb\n"
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
-    page = json.loads(get_build_console_output(job_name="my-job", build_number=1, offset=1, limit=1))
-    assert page["output"] == "\r\n"
-    assert page["next_offset"] == 2
+def test_window_clamps_oversized_limit(fake, mock_client):
+    fake.raw = b"a" * 200_000
+    page = window(limit=500_000)
+    assert len(page["output"]) == 100_000
+    assert "capped" in page["note"]
+    mock_client.get_build_console_output.assert_not_called()  # /consoleText sends the whole log
 
 
-def test_console_start_between_raw_cr_and_lf(mock_client):
-    raw = b"ab\r\ncd\n"
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
-    page = json.loads(get_build_console_output(job_name="my-job", build_number=1, offset=3))
-    assert page["next_offset"] == len(raw)
+def test_window_has_more_while_the_build_runs(fake):
+    fake.raw, fake.running = b"a\n", True
+    page = window()
+    assert (page["output"], page["next_offset"]) == ("a\r\n", 3)
+    assert page["has_more"] is True
+
+
+def test_empty_log(fake):
+    fake.raw = b""
+    result = find("error")
+    assert (result["matches"], result["total_matches"], result["next_offset"]) == ([], 0, 0)
+    assert result["scanned_all"] is True
+    page = window()
+    assert (page["output"], page["next_offset"], page["total_size"]) == ("", 0, 0)
     assert page["has_more"] is False
 
 
-def test_search_offset_exact_after_an_overlong_line_is_split(mock_client, monkeypatch):
-    import mcp_jenkins_client.pagination as pagination
-    monkeypatch.setattr(pagination, "MAX_LINE_BYTES", 8)
-    raw = b"short\n" + b"x" * 40 + b"\nERROR: after long line\n"
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(raw)
-    hit = json.loads(search_build_console(
-        job_name="my-job", build_number=1, pattern="^ERROR", context_lines=0))["matches"][0]
-    assert hit["byte_offset"] == raw.index(b"ERROR")
+def test_log_without_trailing_newline(fake):
+    fake.raw = b"first\nERROR: last"
+    result = find("error")
+    [m] = result["matches"]
+    assert (m["line"], m["line_number"], m["before"]) == ("ERROR: last", 2, ["first"])
+    assert result["scanned_all"] is True
+    assert result["next_offset"] == len(fake.sends(fake.raw))
+    page = window(offset=m["byte_offset"])
+    assert (page["output"], page["has_more"]) == ("ERROR: last", False)
 
 
-def test_console_offset_past_the_end_returns_nothing(mock_client):
-    """Jenkins restarts from byte 0 when start is past the end; don't return the log head."""
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.side_effect = fake_progressive_text(LF_LOG)
-    page = json.loads(get_build_console_output(
-        job_name="my-job", build_number=1, offset=len(LF_LOG) + 50))
-    assert page["output"] == ""
-    assert page["has_more"] is False
-
-
-def test_search_build_console_case_sensitive(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(LOG)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="ERROR",
-                             ignore_case=False)
-    )
-    assert result["total_matches"] == 1
-
-
-def test_search_build_console_caps_matches(mock_client):
-    body = b"".join(b"error %d\n" % i for i in range(100))
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(body)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="error",
-                             max_matches=5, context_lines=0)
-    )
-    assert result["returned"] == 5
-    assert result["total_matches"] == 100
-    assert result["truncated"] is True
-
-
-def test_search_build_console_truncates_long_context_lines(mock_client):
-    """Context lines must be clipped too, or one huge line blows the response."""
-    body = b"x" * 400_000 + b"\nERROR here\n" + b"y" * 400_000 + b"\n"
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(body, chunk=65536)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="ERROR",
-                             context_lines=1)
-    )
-    match = result["matches"][0]
-    assert all(len(x) <= 2000 for x in match["before"])
-    assert all(len(x) <= 2000 for x in match["after"])
-
-
-def test_search_build_console_respects_char_budget_with_context(mock_client):
-    """A pattern matching every line must not produce an unbounded payload."""
-    body = b"".join(b"error %d %s\n" % (i, b"z" * 1900) for i in range(200))
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(body, chunk=65536)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="error",
-                             max_matches=200, context_lines=5)
-    )
-    assert len(json.dumps(result)) < 400_000
-
-
-def test_search_build_console_no_matches(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    mock_client.jenkins_request.return_value = stream_response(LOG)
-    result = json.loads(
-        search_build_console(job_name="my-job", build_number=1, pattern="nope")
-    )
-    assert result["total_matches"] == 0
-    assert result["matches"] == []
-    assert result["lines_scanned"] == 8
+def test_offsets_past_the_end_negative_and_mid_line(fake):
+    fake.raw = b"ERROR: one\nok\nERROR: two\n"
+    end = len(fake.sends(fake.raw))
+    # past the end of a finished log: nothing (Jenkins itself would restart from 0)
+    assert (window(offset=end + 10)["output"], window(offset=end + 10)["has_more"]) == ("", False)
+    assert find("error", from_offset=end + 10)["matches"] == []
+    # negative: from the start
+    assert (window(offset=-5, limit=5)["output"], window(offset=-5)["offset"]) == ("ERROR", 0)
+    assert [m["line_number"] for m in find("error", from_offset=-5)["matches"]] == [1, 3]
+    # mid-line: a window reads from exactly there, a search starts at the next line
+    assert window(offset=3, limit=3)["output"] == "OR:"
+    assert [m["line_number"] for m in find("error", from_offset=3)["matches"]] == [3]
 
 
 def test_get_build_env_vars(mock_client):

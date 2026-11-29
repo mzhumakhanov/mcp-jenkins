@@ -13,7 +13,7 @@ Real-world usage is overwhelmingly one workflow: **trigger a build → wait for 
 A `.venv/` is already present in the repo root.
 
 ```bash
-.venv/bin/python -m pytest                              # all tests (146)
+.venv/bin/python -m pytest                              # all tests (240)
 .venv/bin/python -m pytest tests/test_tools_jobs.py     # one file
 .venv/bin/python -m pytest -k test_search_jobs_regex    # one test
 .venv/bin/pip install -e ".[dev]"                       # editable install + pytest
@@ -31,11 +31,12 @@ on a real server. `scripts/verify_live.py` covers that gap: it is read-only,
 imports `src/` directly (so it needs no MCP session and no server restart), and
 reads credentials from `.mcp.json` — which is gitignored and must stay that way.
 Point it at a **failed Pipeline build**; that exercises the most fragile paths
-(progressive-log tail, byte-offset round-trip, wfapi stage drill-down).
+(one shared log download, the second search on the local copy, byte-offset
+round-trip, wfapi stage drill-down). It uses a fresh temporary log cache.
 
 ## Configuration
 
-Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS_URL`, `JENKINS_USERNAME`, `JENKINS_API_TOKEN`. Optional `JENKINS_TIMEOUT` (seconds, default 60) is passed to `jenkins.Jenkins(timeout=...)` — python-jenkins applies it to every request, streamed or not; without it a stalled Jenkins hangs a call forever. They are only read on first tool call, not at startup — bad credentials surface as an error from the first tool invocation.
+Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS_URL`, `JENKINS_USERNAME`, `JENKINS_API_TOKEN`. Optional `JENKINS_TIMEOUT` (seconds, default 60) is passed to `jenkins.Jenkins(timeout=...)` — python-jenkins applies it to every request, streamed or not; without it a stalled Jenkins hangs a call forever. Optional `JENKINS_LOG_CACHE_MB` (default 1024) caps the log cache on disk; `0` turns it off. Optional `JENKINS_RETRIES` (default 3) sets the HTTP retry count; `0` disables retries. They are only read on first tool call, not at startup — bad credentials surface as an error from the first tool invocation.
 
 ## Versioning
 
@@ -61,10 +62,11 @@ Which one a tool uses matters, because two of them are not actually server-side.
 
 Logs on this workload reach 160 MB+, so the log path has its own rules:
 
-- **Never fetch via `client.get_build_console_output()`** — that hits `/consoleText`, which returns the *entire* log regardless of the window you want. `pagination.fetch_console_chunk()` uses `/logText/progressiveText?start=N` instead, transferring only the tail from `N`, and reads the true total from the `X-Text-Size` header.
-- **Two byte counts.** progressiveText sends every lone LF as CRLF, but its `start=` and `X-Text-Size` count bytes of Jenkins' *raw* log, so the text received is longer than the positions it is addressed by (one byte per Linux-agent line). Every offset a tool hands out (`byte_offset`, `offset`, `next_offset`) is a raw position, converted by `pagination.to_log_position()`. The conversion is exact when a log has one line-ending style (`offsets_exact: true`); when it mixes both, an original CRLF and an added one look alike, so it errs early: a hit lands on its line or up to `offset_slack` bytes before (bounded by the rarer style's line count — thousands of bytes for a Windows agent's CRLF output followed by `[Pipeline]` LF lines), pages overlap, never skip. The model assumes the body differs from the raw log only by those added CRs — checked live on an 84 MB log with Windows steps (no U+FFFD replacement characters; added bytes ≤ CRLF count). If Jenkins ever re-encoded invalid bytes, `added` would exceed the CRLF count and offsets could land late; that has not been observed, so there is no guard. A `start` past the end makes Jenkins restart from byte 0, so `get_build_console_output` returns nothing for it. Mixing the two counts is what broke search-to-window and paging (verified live: a mid-log hit landed 21,799 bytes late, pages skipped ~570 chars each).
-- `pagination.iter_console_lines()` streams via `iter_content` and splits on raw bytes, yielding received-text positions plus how many CRLF line ends came before; callers convert once the stream ends and the totals are known. Don't switch it to `iter_lines()` — that strips the terminator and loses the count.
-- `search_build_console` is the intended entry point for "why did this fail". It streams the log once and returns matches with line numbers and byte offsets; those offsets feed back into `get_build_console_output`.
+- **Never fetch via `client.get_build_console_output()`** — that hits `/consoleText`, which returns the *entire* log regardless of the window you want. The log store reads `/logText/progressiveText?start=N`, which transfers only the text from `N`.
+- **One rule for positions.** Every offset a tool hands out or takes (`byte_offset`, `offset`, `next_offset`, `from_offset`, `total_size`) is a byte position in the text this server returns: the text exactly as progressiveText sent it, counted from byte 0. Jenkins' raw-log positions (`start=`, `X-Text-Size`) differ — lone LF sent as CRLF, invalid bytes as U+FFFD, a non-UTF-8 build charset re-encoded — and stay inside the store. The old conversion between the two was wrong in principle and is gone (verified live: a mid-log hit landed 21,799 bytes late, pages skipped ~570 chars each).
+- **The log store** (`log_text.py`; design: `docs/superpowers/specs/2026-11-29-log-reading-design.md`). `log_chunks(job, build, start)` is the one way tools read a log: a context manager yielding a `LogReader` over the text from `start`, with `.length` (known so far) and `.finished`. Each build has an exact local copy under `$XDG_CACHE_HOME/mcp-jenkins-client/logs/`, keyed by server, job, build number and build timestamp; the key request (`api/json?tree=timestamp`) also makes a deleted build fail instead of serving its copy. A finished copy costs only the key request. Otherwise one background download per build (per process) appends to a temp file that every reader follows, and is swapped in with `os.replace` when it ends; it stops early once no reader is left. `JENKINS_LOG_CACHE_MB` caps the disk; `0`, or any cache error (full disk, foreign-owned directory), turns the cache off: later reads stream from Jenkins with the same positions (a read caught mid-download fails once, asking for a retry).
+- `log_lines.iter_lines()` splits the chunks into `(line_number, offset, text)` in linear time; a line over `MAX_LINE_BYTES` comes out in pieces that share its line number.
+- `search_build_console` (`log_search.search`) is the intended entry point for "why did this fail". It always reads from 0, so line numbers are absolute and context before `from_offset` is there, and stops once `max_matches` matches and their context are collected unless `count_all` — so `total_matches` is a lower bound unless `scanned_all`. Passing `next_offset` back as `from_offset` returns every match once (a running build's unfinished last line may repeat); `byte_offset` feeds `get_build_console_output`.
 
 ### wfapi is a three-level tree
 
@@ -74,7 +76,7 @@ Logs on this workload reach 160 MB+, so the log path has its own rules:
 
 ### Blocking tools
 
-`wait_for_build` and `wait_for_queue_item` block server-side, bounded by `timeout_seconds` (default 300, max 3600). On expiry they return the current state with `timed_out: true` rather than raising, so the caller re-invokes to keep waiting — that keeps each call inside MCP client request timeouts. While they wait they call `server.report_progress()` (as does `search_build_console`, every `PROGRESS_EVERY_LINES` lines), which relays MCP progress notifications from the worker thread so the client does not abort a silent call as idle; it is a no-op outside an MCP request. Claude Code still moves any call longer than ~2 min to the background — that is client policy and harmless, the result arrives as a notification. `get_build_status` is the cheap `tree=`-scoped poll primitive both are built on; prefer it over `get_build_info` when you only need result/building.
+`wait_for_build` and `wait_for_queue_item` block server-side, bounded by `timeout_seconds` (default 300, max 3600). On expiry they return the current state with `timed_out: true` rather than raising, so the caller re-invokes to keep waiting — that keeps each call inside MCP client request timeouts. While they wait they call `server.report_progress()` (as do `search_build_console`, with its scan offset every `PROGRESS_EVERY_LINES` lines, and the log store, with the downloaded bytes while a reader waits), which relays MCP progress notifications from the worker thread so the client does not abort a silent call as idle; it is a no-op outside an MCP request, and skips a value not larger than the last one sent for that call (MCP progress must increase). Claude Code still moves any call longer than ~2 min to the background — that is client policy and harmless, the result arrives as a notification. `get_build_status` is the cheap `tree=`-scoped poll primitive both are built on; prefer it over `get_build_info` when you only need result/building.
 
 Recursive/search results are deliberately stripped to `name`/`url`/`color`/`fullname` — `get_all_jobs()` returns deeply nested structures that otherwise blow up the response.
 
@@ -91,7 +93,7 @@ Recursive/search results are deliberately stripped to `name`/`url`/`color`/`full
 
 Tools return `str`, never dicts. `dict`/`list` results are `json.dumps()`-ed; XML config and console text are returned raw; mutations return `{"result": true}`; `build_job` returns `{"queue_id": N}`; existence checks return `{"exists": bool}`. `get_build_artifact` returns text directly, falling back to `{"encoding": "base64", "content": ...}` on `UnicodeDecodeError`.
 
-No custom exception wrapping, no retries, no caching — python-jenkins exceptions propagate to FastMCP, which turns them into MCP errors.
+No custom exception wrapping — python-jenkins exceptions propagate to FastMCP, which turns them into MCP errors. Transient failures are retried at the HTTP layer (`server.TimeoutAwareRetry`, `JENKINS_RETRIES`, default 3): 502/503/504 responses on idempotent methods and refused connections (`NewConnectionError`). Never retried: read timeouts and connect timeouts (Jenkins may already be processing the request), and any non-idempotent method such as POST on a status error — a sent POST is never repeated. The only cache is the log store's copies of console logs; job lists, status and stage logs are always fetched.
 
 ## Docs
 

@@ -17,7 +17,7 @@ from mcp import ClientSession
 from mcp.shared.memory import create_connected_server_and_client_session
 
 import mcp_jenkins_client.tools  # noqa: F401  (registers every tool)
-from mcp_jenkins_client.server import mcp
+from mcp_jenkins_client.server import mcp, report_progress, tool
 
 
 def test_blocking_tool_does_not_stall_other_calls(mock_client):
@@ -106,19 +106,71 @@ def test_wait_for_queue_item_reports_why_it_is_waiting(mock_client):
     assert any("next available executor" in (msg or "") for _, _, msg in progress)
 
 
-def test_search_build_console_reports_progress_on_large_logs(mock_client):
-    mock_client._get_job_folder.return_value = ("", "my-job")
-    body = b"just a line\n" * 300_000
-    stream = MagicMock()
-    stream.iter_content.side_effect = lambda chunk_size=None: (
-        body[i : i + 65536] for i in range(0, len(body), 65536)
-    )
-    mock_client.jenkins_request.return_value = stream
+def test_search_build_console_reports_progress_on_large_logs(fake):
+    fake.raw = b"just a line\n" * 300_000
     _, progress = _call_collecting_progress(
         "search_build_console",
         {"job_name": "my-job", "build_number": 1, "pattern": "never-matches"},
     )
     assert progress, "no progress sent while scanning a 300k-line log"
+
+
+def test_progress_only_ever_increases():
+    """MCP progress must increase; one call reports both download and scan positions."""
+    @tool()
+    def progress_probe() -> str:
+        for value in (1, 1, 3, 2, 5):
+            report_progress(value)
+        return "ok"
+
+    try:
+        _, progress = _call_collecting_progress("progress_probe", {})
+    finally:
+        mcp.remove_tool("progress_probe")
+    assert [value for value, _, _ in progress] == [1, 3, 5]
+
+
+def test_search_through_the_mcp_protocol(fake):
+    fake.raw = b"ERROR: one\nok\nERROR: two\n"
+    result, _ = _call_collecting_progress(
+        "search_build_console",
+        {"job_name": "my-job", "build_number": 1, "pattern": "error",
+         "from_offset": 1, "count_all": True},
+    )
+    found = json.loads(result.content[0].text)
+    assert [m["line_number"] for m in found["matches"]] == [3]
+    assert found["scanned_all"] is True
+
+
+def test_build_number_accepts_a_number_and_an_alias(mock_client):
+    mock_client._get_job_folder.return_value = ("", "my-job")
+    mock_client.jenkins_request.side_effect = [
+        _json_response({"number": 42, "result": "SUCCESS", "building": False}),
+        _json_response({"number": 7, "timestamp": 123}),
+        _json_response({"number": 7, "result": "FAILURE", "building": False}),
+    ]
+    numeric, _ = _call_collecting_progress(
+        "get_build_status", {"job_name": "my-job", "build_number": 42}
+    )
+    aliased, _ = _call_collecting_progress(
+        "get_build_status", {"job_name": "my-job", "build_number": "lastBuild"}
+    )
+    assert json.loads(numeric.content[0].text)["result"] == "SUCCESS"
+    payload = json.loads(aliased.content[0].text)
+    assert payload["result"] == "FAILURE"
+    assert payload["build_number"] == 7
+
+
+def test_delete_build_rejects_an_alias(mock_client):
+    async def scenario():
+        async with create_connected_server_and_client_session(mcp) as client:
+            return await client.call_tool(
+                "delete_build", {"job_name": "my-job", "build_number": "lastBuild"}
+            )
+
+    result = anyio.run(scenario)
+    assert result.isError
+    mock_client.delete_build.assert_not_called()
 
 
 def test_server_reports_its_own_version(monkeypatch):

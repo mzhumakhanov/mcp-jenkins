@@ -48,6 +48,8 @@ Set the following environment variables:
 | `JENKINS_USERNAME` | Yes | Jenkins username |
 | `JENKINS_API_TOKEN` | Yes | Jenkins API token |
 | `JENKINS_TIMEOUT` | No | Per-request HTTP timeout in seconds (default `60`) |
+| `JENKINS_LOG_CACHE_MB` | No | Disk cap for the [log cache](#log-cache) in MB (default `1024`); `0` turns the cache off |
+| `JENKINS_RETRIES` | No | Retries for transient failures — 502/503/504 responses and refused connections (default `3`); `0` disables |
 
 ### Claude Desktop / Claude Code
 
@@ -92,7 +94,8 @@ For the Docker image, the client starts a container for each session:
 ```
 
 - `-i` is required: the server talks to the client over stdin and stdout.
-- `-e NAME` without a value passes the variable from `env` into the container, so the token stays out of the command line. Add `"-e", "JENKINS_TIMEOUT"` to pass the optional timeout.
+- `-e NAME` without a value passes the variable from `env` into the container, so the token stays out of the command line. Add `"-e", "JENKINS_TIMEOUT"` or `"-e", "JENKINS_LOG_CACHE_MB"` to pass an optional setting.
+- Add `"-v", "mcp-jenkins-cache:/root/.cache/mcp-jenkins-client"` to `args` to keep the [log cache](#log-cache) across sessions; without it each container starts with an empty cache.
 - Inside the container, `localhost` is the container itself. For a Jenkins on your own machine, use `http://host.docker.internal:8080` (on Linux, also add `"--add-host=host.docker.internal:host-gateway"` to `args`).
 
 ## Available Tools (54)
@@ -114,13 +117,14 @@ For the Docker image, the client starts a container for each session:
 - `search_jobs` — Search jobs by regex across all folder depths
 
 ### Builds (16 tools)
+Every build tool except `delete_build` accepts `lastBuild`, `lastSuccessfulBuild`, `lastFailedBuild` or `lastCompletedBuild` in place of a build number; responses to an alias include the resolved `build_number`. Right after `build_job`, `lastBuild` is still the previous build — use the build number from `wait_for_queue_item`.
 - `list_builds` — List builds for a job with pagination (optionally with each build's result and parameters)
 - `build_job` — Trigger a build (auto-routes parameterized jobs to `buildWithParameters`; on a multibranch project, starts a branch scan)
 - `get_build_info` — Get full build details
 - `get_build_status` — Get just result/building/duration — cheap, use for polling
 - `wait_for_build` — Block until a build finishes (bounded, default 300s)
 - `get_build_console_output` — Read a byte range of the console log
-- `search_build_console` — Regex-search the console log, with context lines
+- `search_build_console` — Regex-search the console log, with context lines; page with `from_offset`
 - `get_build_stages` — Get pipeline stage info
 - `get_stage_log` — Read one pipeline stage's log
 - `get_failed_stage_log` — Jump straight to the tail of the first failed stage
@@ -195,11 +199,35 @@ search them:
 Use search_build_console with pattern='ERROR|Traceback|FAILED' to find failures
 ```
 
-Each match reports a `byte_offset` you can pass back to
-`get_build_console_output` to read around it. The offset is never after its line,
-but may sit up to `offset_slack` bytes before it — 0 unless the log mixes Windows
-and Linux line endings — so read with `limit` of at least `offset_slack` plus what
-you need.
+Each match reports a `byte_offset`; pass it to `get_build_console_output` as
+`offset` and the output starts exactly at the matched line. All offsets
+(`byte_offset`, `offset`, `next_offset`, `from_offset`) are byte positions in the
+text the tools return, not in Jenkins' raw log.
+
+The search stops once it has `max_matches` matches (default 50) and their context,
+so `total_matches` means "at least this many" unless `scanned_all` is true. Pass `count_all=true` to read the whole log for an exact count. For the
+next batch, pass the result's `next_offset` as `from_offset`: paging that way
+returns every match exactly once, with absolute line numbers (a running build's
+unfinished last line may repeat).
+
+## Log cache
+
+The first read of a build's log downloads it from Jenkins and keeps an exact copy
+on disk, so later searches and reads of that build — also in later sessions — read
+the local copy instead of downloading it again. A running build's copy is extended
+with only what was added. Parallel calls in one session share one download per
+build.
+
+- Location: `$XDG_CACHE_HOME/mcp-jenkins-client/logs/`, default
+  `~/.cache/mcp-jenkins-client/logs/`.
+- The cache stores build log text on disk. The directory is made private to your
+  user (mode `0700`), and the cache turns itself off if someone else owns it. On
+  Windows there is no such check, so no privacy promise.
+- `JENKINS_LOG_CACHE_MB` caps its size (default `1024`); the least recently read
+  copies go first, and copies unread for 7 days are deleted. `0` turns the cache
+  off: every call then streams the log from Jenkins.
+- A cache error (such as a full disk) turns the cache off for the rest of the
+  session; a call caught by it mid-download fails once, asking for a retry.
 
 ## License
 

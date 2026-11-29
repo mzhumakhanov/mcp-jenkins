@@ -5,29 +5,20 @@ import base64
 import json
 import re
 import time
-from collections import deque
 
 import requests as req_lib
 
+from mcp_jenkins_client import log_search
+from mcp_jenkins_client.build_ref import resolve_build_number, with_build_number
+from mcp_jenkins_client.log_lines import utf8_boundary
+from mcp_jenkins_client.log_text import log_chunks
 from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
-from mcp_jenkins_client.pagination import (
-    build_url,
-    fetch_console_chunk,
-    iter_console_lines,
-    job_url,
-    log_position_slack,
-    log_positions_exact,
-    to_log_position,
-)
+from mcp_jenkins_client.pagination import build_url, job_url
 
 # A single tool result larger than this reliably blows the MCP client's token
 # cap, which drops the whole payload. Clamp rather than emit something unusable.
 CONSOLE_MAX_BYTES = 100_000
-SEARCH_CHAR_BUDGET = 200_000
-MAX_LINE_CHARS = 2_000
 WAIT_MAX_SECONDS = 3600
-# How often search_build_console tells the client it is still scanning.
-PROGRESS_EVERY_LINES = 100_000
 FAILED_STATUSES = ("FAILED", "UNSTABLE", "ABORTED")
 
 
@@ -200,19 +191,21 @@ def _fetch_status(job_name: str, build_number: int) -> dict:
 
 
 @tool()
-def get_build_status(job_name: str, build_number: int) -> str:
+def get_build_status(job_name: str, build_number: int | str) -> str:
     """Get just the status of a build — result, building, duration, timestamp.
 
     Cheap alternative to get_build_info when all you need is whether the build
     finished and how it ended. Use this for polling.
     """
-    return json.dumps(_fetch_status(job_name, build_number))
+    build_number, timestamp = resolve_build_number(job_name, build_number)
+    status = _fetch_status(job_name, build_number)
+    return json.dumps(with_build_number(status, build_number, timestamp))
 
 
 @tool()
 def wait_for_build(
     job_name: str,
-    build_number: int,
+    build_number: int | str,
     timeout_seconds: int = 300,
     poll_interval_seconds: int = 10,
 ) -> str:
@@ -221,14 +214,19 @@ def wait_for_build(
     Waits at most timeout_seconds (default 300, max 3600). If the build is still
     running when the timeout expires, returns the current status with
     timed_out=true — call again to keep waiting.
+
+    build_number also accepts lastBuild, lastSuccessfulBuild, lastFailedBuild and
+    lastCompletedBuild. Right after build_job, lastBuild is still the *previous*
+    build — wait on the build_number returned by wait_for_queue_item instead.
     """
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     timeout_seconds = max(1, min(int(timeout_seconds), WAIT_MAX_SECONDS))
     poll_interval_seconds = max(2, min(int(poll_interval_seconds), 60))
     deadline = time.monotonic() + timeout_seconds
 
     polls = 0
     while True:
-        status = _fetch_status(job_name, build_number)
+        status = with_build_number(_fetch_status(job_name, build_number), build_number, timestamp)
         polls += 1
         if not status.get("building", False):
             return json.dumps({**status, "timed_out": False, "polls": polls})
@@ -248,187 +246,116 @@ def wait_for_build(
 
 
 @tool()
-def get_build_info(job_name: str, build_number: int) -> str:
+def get_build_info(job_name: str, build_number: int | str) -> str:
     """Get full details for a specific build including result, duration, and parameters. For just the status, prefer get_build_status."""
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
-    return json.dumps(client.get_build_info(job_name, build_number))
-
-
-def _utf8_boundary(data: bytes, end: int) -> int:
-    """Move ``end`` back so it does not split a UTF-8 character (forward if that empties it)."""
-    if end >= len(data):
-        return len(data)
-    start = end
-    while start > 0 and end - start < 3 and (data[start] & 0xC0) == 0x80:
-        start -= 1  # back over continuation bytes to the lead byte
-    lead = data[start]
-    length = 4 if lead >= 0xF0 else 3 if lead >= 0xE0 else 2 if lead >= 0xC0 else 1
-    if start + length <= end:
-        return end  # the character before end is complete
-    return start if start > 0 else min(len(data), start + length)
+    info = client.get_build_info(job_name, build_number)
+    return json.dumps(with_build_number(info, build_number, timestamp))
 
 
 @tool()
-def get_build_console_output(job_name: str, build_number: int, offset: int = 0, limit: int = 10000) -> str:
+def get_build_console_output(job_name: str, build_number: int | str, offset: int = 0, limit: int = 10000) -> str:
     """Read a byte range of a build's console log.
 
     Build logs reach hundreds of megabytes. To find something specific, use
     search_build_console instead of scanning with offsets — and when a pipeline
     stage failed, get_failed_stage_log is narrower still.
 
-    limit is capped at 100000 bytes; paginate with next_offset from the response.
-    offset and next_offset are positions in Jenkins' raw log, so the text returned
-    can be longer than next_offset - offset (Jenkins sends LF line ends as CRLF).
-    A page never ends inside a CRLF pair or a multi-byte character.
+    offset and next_offset are byte positions in the returned text: a search
+    match's byte_offset reads back exactly at its line. limit is capped at 100000
+    bytes; paginate with next_offset. A page never splits a character. total_size
+    is the text length known so far; has_more stays true while the build runs.
+    Reading at offset N first downloads the log up to N (once; later calls read
+    the local copy).
     """
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     offset = max(0, int(offset))
     requested = max(1, int(limit))
     limit = min(requested, CONSOLE_MAX_BYTES)
 
-    data, total_size, _ = fetch_console_chunk(job_name, build_number, offset)
-    if offset > total_size:
-        # Jenkins restarts from byte 0 when start is past the end; don't hand back the log head.
-        # (Known only after the response arrives, so the whole log was downloaded for this.)
-        return json.dumps({
-            "output": "",
-            "offset": offset,
-            "next_offset": total_size,
-            "total_size": total_size,
-            "has_more": False,
-            "note": "offset is past the end of the log",
-        })
-    end = _utf8_boundary(data, min(limit, len(data)))
-    if 0 < end < len(data) and data[end - 1] == ord("\r") and data[end] == ord("\n"):
-        # Keep a CRLF pair on one page; the CR may be one Jenkins added.
-        end = end - 1 if end > 1 else end + 1
-    window = data[:end]
-    # offset/next_offset are raw log positions; the text Jenkins sends is longer.
-    # This needs len(data) of the WHOLE tail (fetch_console_chunk reads to the end):
-    # a future "fetch only limit bytes" change must also change this conversion.
-    next_offset = offset + to_log_position(
-        len(window), window.count(b"\r\n"), len(data), total_size - offset)
+    data = bytearray()
+    with log_chunks(job_name, build_number, offset, timestamp) as reader:
+        for chunk in reader:
+            data += chunk
+            if len(data) >= limit + 4:  # enough to see the whole character at the cut
+                break
+        length, finished = reader.length, reader.finished
+    window = bytes(data[:utf8_boundary(data, limit)])
+    next_offset = offset + len(window)
 
     result = {
         "output": window.decode("utf-8", "replace"),
         "offset": offset,
         "next_offset": next_offset,
-        "total_size": total_size,
-        "has_more": next_offset < total_size,
+        "total_size": length,
+        "has_more": next_offset < length or not finished,
     }
     if requested > CONSOLE_MAX_BYTES:
         result["note"] = (
             f"limit {requested} capped to {CONSOLE_MAX_BYTES} bytes; "
             "use search_build_console to locate relevant sections"
         )
-    return json.dumps(result)
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
 def search_build_console(
     job_name: str,
-    build_number: int,
+    build_number: int | str,
     pattern: str,
     context_lines: int = 2,
     max_matches: int = 50,
     ignore_case: bool = True,
+    from_offset: int = 0,
+    count_all: bool = False,
 ) -> str:
     """Search a build's console log with a regex and return matching lines with context.
 
-    Streams the log server-side, so this works on multi-hundred-MB logs that are
-    impractical to page through with get_build_console_output. Each match reports
-    its line number and byte offset — feed that offset back to
-    get_build_console_output to read around it. An offset is never after its
-    line; it may sit up to offset_slack bytes before it (0 unless the log mixes
-    Windows and Linux line endings, when it can reach thousands of bytes), so
-    read with limit >= offset_slack + the length you need.
+    Works on multi-hundred-MB logs that are impractical to page through with
+    get_build_console_output. Each match reports its line number and byte_offset;
+    get_build_console_output(offset=byte_offset) reads back exactly at that line.
+    The log is downloaded once and kept locally, so repeated searches are fast.
 
-    Scans the whole log once even after max_matches is reached, so total_matches
-    is an exact count; on a very large log expect one full read. Prefer
-    get_failed_stage_log when you already know a pipeline stage failed.
+    Stops after max_matches matches (and their context) unless count_all=true, so
+    total_matches is a lower bound unless scanned_all is true. For the next batch,
+    pass next_offset as from_offset: paging that way returns every match once
+    (a running build's unfinished last line may repeat).
+    Prefer get_failed_stage_log when you already know a pipeline stage failed.
 
     Args:
         pattern: Python regex (re.search) matched per line, e.g. 'error|FAILED|Traceback'
         context_lines: Lines of context on each side of a match (0-20, default 2)
         max_matches: Maximum matches to return (1-200, default 50)
         ignore_case: Case-insensitive matching (default True)
+        from_offset: Match only lines starting at or after this byte offset (default 0)
+        count_all: Read the whole log for an exact total_matches (default False)
     """
-    regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-    context_lines = max(0, min(int(context_lines), 20))
-    max_matches = max(1, min(int(max_matches), 200))
-
-    # Context lines are clipped exactly like matched lines. A single 400 KB line
-    # (base64 blob, `set -x` dump) would otherwise land in `before`/`after`
-    # untruncated and blow the response the caller can actually accept.
-    before: deque = deque(maxlen=context_lines)
-    matches: list[dict] = []
-    pending: list[dict] = []
-    total_matches = 0
-    used_chars = 0
-    lines_scanned = 0
-    stats: dict = {}
-
-    for lineno, sent_offset, line, crlf_before in iter_console_lines(
-        job_name, build_number, stats=stats
-    ):
-        lines_scanned = lineno
-        if lineno % PROGRESS_EVERY_LINES == 0:
-            report_progress(lineno, None, f"scanned {lineno} lines, {total_matches} matches")
-        clipped = line[:MAX_LINE_CHARS]
-
-        for entry in list(pending):
-            entry["after"].append(clipped)
-            used_chars += len(clipped)
-            if len(entry["after"]) >= context_lines:
-                pending.remove(entry)
-
-        if regex.search(line):
-            total_matches += 1
-            if len(matches) < max_matches and used_chars < SEARCH_CHAR_BUDGET:
-                entry = {
-                    "line_number": lineno,
-                    "byte_offset": (sent_offset, crlf_before),  # resolved after the scan
-                    "line": clipped,
-                    "before": list(before),
-                    "after": [],
-                }
-                used_chars += len(clipped) + sum(len(x) for x in entry["before"])
-                matches.append(entry)
-                if context_lines:
-                    pending.append(entry)
-
-        before.append(clipped)
-
-    # Raw log positions need the totals, known only once the whole log is read.
-    totals = (stats["sent_total"], stats["raw_total"])
-    for entry in matches:
-        sent_offset, crlf_before = entry["byte_offset"]
-        entry["byte_offset"] = to_log_position(sent_offset, crlf_before, *totals)
-        entry["offset_slack"] = log_position_slack(crlf_before, *totals, stats["crlf_total"])
-
-    return json.dumps({
-        "matches": matches,
-        "offsets_exact": log_positions_exact(
-            stats["sent_total"], stats["raw_total"], stats["crlf_total"]),
-        "returned": len(matches),
-        "total_matches": total_matches,
-        "truncated": total_matches > len(matches),
-        "lines_scanned": lines_scanned,
-        "pattern": pattern,
-    })
+    build_number, timestamp = resolve_build_number(job_name, build_number)
+    result = log_search.search(
+        job_name, build_number, pattern, context_lines=context_lines,
+        max_matches=max_matches, ignore_case=ignore_case, from_offset=from_offset,
+        count_all=count_all, timestamp=timestamp,
+    )
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
-def get_build_env_vars(job_name: str, build_number: int) -> str:
+def get_build_env_vars(job_name: str, build_number: int | str) -> str:
     """Get environment variables used in a specific build."""
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
-    return json.dumps(client.get_build_env_vars(job_name, build_number))
+    env = client.get_build_env_vars(job_name, build_number)
+    return json.dumps(with_build_number(env, build_number, timestamp))
 
 
 @tool()
-def get_build_test_report(job_name: str, build_number: int) -> str:
+def get_build_test_report(job_name: str, build_number: int | str) -> str:
     """Get test results for a specific build including pass/fail/skip counts."""
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
-    return json.dumps(client.get_build_test_report(job_name, build_number))
+    report = client.get_build_test_report(job_name, build_number)
+    return json.dumps(with_build_number(report, build_number, timestamp))
 
 
 def _strip_links(obj):
@@ -440,15 +367,17 @@ def _strip_links(obj):
 
 
 @tool()
-def get_build_stages(job_name: str, build_number: int, include_links: bool = False) -> str:
+def get_build_stages(job_name: str, build_number: int | str, include_links: bool = False) -> str:
     """Get pipeline stage information for a build (requires Pipeline job).
 
     Returns each stage's id, name, status and duration. Pass a stage id to
     get_stage_log to read only that stage's output. The wfapi _links blob is
     stripped by default because the stage id is all the log tools need.
     """
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     stages = client.get_build_stages(job_name, build_number)
+    stages = with_build_number(stages, build_number, timestamp)
     return json.dumps(stages if include_links else _strip_links(stages))
 
 
@@ -496,7 +425,7 @@ def _collect_stage_log(job_name: str, build_number: int, stage_id: str):
 @tool()
 def get_stage_log(
     job_name: str,
-    build_number: int,
+    build_number: int | str,
     stage_id: str,
     offset: int = 0,
     limit: int = 10000,
@@ -507,12 +436,13 @@ def get_stage_log(
     build log — prefer it when you already know which stage failed. limit is
     capped at 100000 characters.
     """
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     offset = max(0, int(offset))
     limit = min(max(1, int(limit)), CONSOLE_MAX_BYTES)
 
     text, steps = _collect_stage_log(job_name, build_number, stage_id)
     window = text[offset : offset + limit]
-    return json.dumps({
+    result = {
         "stage_id": stage_id,
         "output": window,
         "offset": offset,
@@ -520,57 +450,61 @@ def get_stage_log(
         "total_size": len(text),
         "has_more": offset + len(window) < len(text),
         "steps": steps,
-    })
+    }
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
-def get_failed_stage_log(job_name: str, build_number: int, limit: int = 10000) -> str:
+def get_failed_stage_log(job_name: str, build_number: int | str, limit: int = 10000) -> str:
     """Find the first failed pipeline stage of a build and return the tail of its log.
 
     One call replaces the usual get_build_stages → hunt-through-console-output
     loop. Returns the *end* of the stage log, where the failure almost always is.
     limit is capped at 100000 characters.
     """
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     limit = min(max(1, int(limit)), CONSOLE_MAX_BYTES)
     client = get_jenkins_client()
     stages = (client.get_build_stages(job_name, build_number) or {}).get("stages") or []
 
     failed = next((s for s in stages if s.get("status") in FAILED_STATUSES), None)
     if failed is None:
-        return json.dumps({
+        result = {
             "failed_stage": None,
             "stages": [
                 {"id": s.get("id"), "name": s.get("name"), "status": s.get("status")}
                 for s in stages
             ],
             "note": "no stage reported FAILED/UNSTABLE/ABORTED",
-        })
-
-    text, steps = _collect_stage_log(job_name, build_number, failed.get("id"))
-    offset = max(0, len(text) - limit)
-    return json.dumps({
-        "failed_stage": {
-            "id": failed.get("id"),
-            "name": failed.get("name"),
-            "status": failed.get("status"),
-            "durationMillis": failed.get("durationMillis"),
-        },
-        "output": text[offset:],
-        "offset": offset,
-        "total_size": len(text),
-        "truncated_from_start": offset > 0,
-        "steps": steps,
-    })
+        }
+    else:
+        text, steps = _collect_stage_log(job_name, build_number, failed.get("id"))
+        offset = max(0, len(text) - limit)
+        result = {
+            "failed_stage": {
+                "id": failed.get("id"),
+                "name": failed.get("name"),
+                "status": failed.get("status"),
+                "durationMillis": failed.get("durationMillis"),
+            },
+            "output": text[offset:],
+            "offset": offset,
+            "total_size": len(text),
+            "truncated_from_start": offset > 0,
+            "steps": steps,
+        }
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
-def stop_build(job_name: str, build_number: int) -> str:
+def stop_build(job_name: str, build_number: int | str) -> str:
     """Stop a running build, escalating through /stop, /term and /kill.
 
     Reports which endpoint succeeded. If all fail with 401/403 the cause is
     usually server-side (missing Job/Cancel permission, or a Jenkins instance
     that requires a session-bound CSRF crumb for POST) rather than a bad token.
     """
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     attempts = []
     for endpoint in ("stop", "term", "kill"):
@@ -578,22 +512,20 @@ def stop_build(job_name: str, build_number: int) -> str:
             client.jenkins_request(
                 req_lib.Request("POST", build_url(job_name, build_number, endpoint))
             )
-            return json.dumps({
-                "result": True,
-                "endpoint": endpoint,
-                "attempts": attempts,
-            })
+            result = {"result": True, "endpoint": endpoint, "attempts": attempts}
+            return json.dumps(with_build_number(result, build_number, timestamp))
         except Exception as exc:
             attempts.append({"endpoint": endpoint, "error": str(exc)[:300]})
 
-    return json.dumps({
+    result = {
         "result": False,
         "attempts": attempts,
         "hint": (
             "All three stop endpoints failed. Verify the token can cancel builds: "
             "curl -X POST -u USER:TOKEN <build-url>/stop"
         ),
-    })
+    }
+    return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
@@ -605,8 +537,9 @@ def delete_build(job_name: str, build_number: int) -> str:
 
 
 @tool()
-def get_build_artifact(job_name: str, build_number: int, artifact_path: str) -> str:
+def get_build_artifact(job_name: str, build_number: int | str, artifact_path: str) -> str:
     """Download a build artifact by its relative path. Returns text content directly, or base64-encoded content for binary files."""
+    build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
     url = build_url(job_name, build_number, f"artifact/{artifact_path}")
     response = client.jenkins_request(req_lib.Request("GET", url))
@@ -614,10 +547,11 @@ def get_build_artifact(job_name: str, build_number: int, artifact_path: str) -> 
         response.content.decode("utf-8")
         return response.text
     except UnicodeDecodeError:
-        return json.dumps({
+        result = {
             "encoding": "base64",
             "content": base64.b64encode(response.content).decode("ascii"),
-        })
+        }
+        return json.dumps(with_build_number(result, build_number, timestamp))
 
 
 @tool()
