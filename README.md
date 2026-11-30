@@ -4,7 +4,19 @@ An open-source [MCP](https://modelcontextprotocol.io/) server that exposes Jenki
 
 ## Installation
 
-Install from source with uv, or build a Docker image. Both start from a clone.
+Run it from PyPI, install from source with uv, or build a Docker image. The source and Docker routes start from a clone.
+
+### From PyPI
+
+Requires [uv](https://docs.astral.sh/uv/). `uvx` downloads the package (and Python 3.10+ if none is installed) and runs it, so there is nothing to install first:
+
+```bash
+uvx mcp-jenkins-client          # starts the server on stdio (needs the variables below)
+```
+
+`uvx` reuses its cached copy; `uvx mcp-jenkins-client@latest` fetches the newest release.
+
+Without uv: `pipx install mcp-jenkins-client`, or `pip install mcp-jenkins-client` into a virtualenv. Both put a `mcp-jenkins-client` command on your `PATH`.
 
 ### From source (uv)
 
@@ -53,7 +65,27 @@ Set the following environment variables:
 
 ### Claude Desktop / Claude Code
 
-Add to your MCP client configuration. For a uv install, use the path to your checkout:
+Add to your MCP client configuration. To run it from PyPI:
+
+```json
+{
+  "mcpServers": {
+    "jenkins": {
+      "command": "uvx",
+      "args": ["mcp-jenkins-client"],
+      "env": {
+        "JENKINS_URL": "https://jenkins.example.com",
+        "JENKINS_USERNAME": "your-username",
+        "JENKINS_API_TOKEN": "your-api-token"
+      }
+    }
+  }
+}
+```
+
+After `pipx install` or `pip install`, use `"command": "mcp-jenkins-client"` with no `args` instead.
+
+For a uv install from source, use the path to your checkout:
 
 ```json
 {
