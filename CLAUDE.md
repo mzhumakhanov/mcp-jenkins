@@ -40,7 +40,7 @@ Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS
 
 ## Versioning
 
-`version` in `pyproject.toml` is the only source of truth (SemVer, 0.x for now). `server.py` reads it from the installed package metadata and sets it as the MCP `serverInfo` version — FastMCP has no version setting and would otherwise report the mcp SDK's own version. To release: bump `version`, commit, `git tag vX.Y.Z`, push `main` and the tag. No changelog file; write release notes on the tag.
+`version` in `pyproject.toml` is the only source of truth (SemVer, 0.x for now). `server.py` reads it from the installed package metadata and sets it as the MCP `serverInfo` version — FastMCP has no version setting and would otherwise report the mcp SDK's own version. To release: bump `version`, commit, `git tag -a vX.Y.Z`, push `main` and the tag (the pre-push hook checks both), then `gh release create vX.Y.Z --verify-tag --notes-file <notes>`. Publishing the release runs `.github/workflows/publish.yml`: tests on Python 3.10 and 3.14, checks the tag matches `version`, builds, uploads to PyPI through Trusted Publishing (no token; GitHub environment `pypi`), then attaches the same wheel and sdist to the release. A tag with no release publishes nothing; to publish an existing tag, run the workflow by hand with that tag. A PyPI version number can never be reused, even after deleting it. No changelog file; release notes go on the GitHub release and describe what changed since the previous release (v0.1.0's describe the whole package).
 
 ## Architecture
 
