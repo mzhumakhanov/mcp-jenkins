@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-jenkins-client"
-version = "0.1.0"
+version = "0.1.1"
 description = "MCP server for Jenkins CI/CD integration via python-jenkins"
 readme = "README.md"
 license = "MIT"
@@ -20,6 +20,9 @@ dependencies = [
 
 [project.scripts]
 mcp-jenkins-client = "mcp_jenkins_client.server:main"
+
+[project.urls]
+Source = "https://github.com/mzhumakhanov/mcp-jenkins"
 
 [project.optional-dependencies]
 dev = [
