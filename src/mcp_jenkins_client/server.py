@@ -15,7 +15,22 @@ from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTime
 from urllib3.util.retry import Retry
 from urllib3.util.util import reraise
 
-mcp = FastMCP("mcp-jenkins-client")
+# Sent to the client at initialize. A client that defers tool schemas shows
+# only tool names until it loads one, so the docstrings that chain the main
+# loop are unseen when the first tool is picked; this is. Backticks mark tool
+# names only: tests check that each one is a registered tool.
+INSTRUCTIONS = """\
+Jenkins CI/CD. Most work is one loop: start a build, wait for it, find out why it failed.
+- Start: `build_job` returns a queue_id; `wait_for_queue_item` turns it into a build_number.
+- Wait: `wait_for_build` on that build_number. Call it again while timed_out is true. \
+Right after a trigger, lastBuild is still the previous build.
+- Why it failed: `get_failed_stage_log` for a Pipeline build; otherwise `search_build_console` \
+with a regex such as 'error|FAILED|Traceback', then `get_build_console_output` at a match's byte_offset.
+- Logs reach hundreds of MB: search them, do not page through them.
+- Build numbers also accept lastBuild, lastSuccessfulBuild, lastFailedBuild and lastCompletedBuild.
+"""
+
+mcp = FastMCP("mcp-jenkins-client", instructions=INSTRUCTIONS)
 
 # FastMCP takes no version, and without one the SDK reports its *own* version
 # in serverInfo. Report ours, from the installed package (pyproject.toml).

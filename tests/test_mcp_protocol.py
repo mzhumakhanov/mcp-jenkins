@@ -8,6 +8,7 @@ schedules them — and scheduling is where the head-of-line blocking lived.
 """
 
 import json
+import re
 import threading
 from importlib.metadata import version as package_version
 from unittest.mock import MagicMock
@@ -173,14 +174,14 @@ def test_delete_build_rejects_an_alias(mock_client):
     mock_client.delete_build.assert_not_called()
 
 
-def test_server_reports_its_own_version(monkeypatch):
-    """FastMCP has no version setting, so the SDK reported its own (mcp 1.x) instead."""
+def _initialize_result(monkeypatch):
+    """What the client receives from the server's initialize response."""
     received = {}
     original_initialize = ClientSession.initialize
 
     async def capturing_initialize(self):
         result = await original_initialize(self)
-        received["server_info"] = result.serverInfo
+        received["result"] = result
         return result
 
     monkeypatch.setattr(ClientSession, "initialize", capturing_initialize)
@@ -190,4 +191,36 @@ def test_server_reports_its_own_version(monkeypatch):
             pass
 
     anyio.run(scenario)
-    assert received["server_info"].version == package_version("mcp-jenkins-client")
+    return received["result"]
+
+
+def test_server_reports_its_own_version(monkeypatch):
+    """FastMCP has no version setting, so the SDK reported its own (mcp 1.x) instead."""
+    server_info = _initialize_result(monkeypatch).serverInfo
+    assert server_info.version == package_version("mcp-jenkins-client")
+
+
+def test_server_sends_instructions_for_the_failed_build_loop(monkeypatch):
+    """Clients that defer tool schemas see only tool names, never the docstrings.
+
+    The instructions arrive up front, so they must name the tools of the
+    trigger -> wait -> find-the-failure loop.
+    """
+    instructions = _initialize_result(monkeypatch).instructions or ""
+    for name in (
+        "build_job",
+        "wait_for_queue_item",
+        "wait_for_build",
+        "get_failed_stage_log",
+        "search_build_console",
+    ):
+        assert name in instructions
+
+
+def test_instructions_name_only_registered_tools(monkeypatch):
+    """A renamed or removed tool must not linger in the instructions."""
+    instructions = _initialize_result(monkeypatch).instructions or ""
+    named = set(re.findall(r"`([a-z_]+)`", instructions))
+    registered = {t.name for t in mcp._tool_manager.list_tools()}
+    assert named, "instructions name no tools in backticks"
+    assert named <= registered, f"not registered: {named - registered}"

@@ -13,7 +13,7 @@ Real-world usage is overwhelmingly one workflow: **trigger a build → wait for 
 A `.venv/` is already present in the repo root.
 
 ```bash
-.venv/bin/python -m pytest                              # all tests (240)
+.venv/bin/python -m pytest                              # all tests (242)
 .venv/bin/python -m pytest tests/test_tools_jobs.py     # one file
 .venv/bin/python -m pytest -k test_search_jobs_regex    # one test
 .venv/bin/pip install -e ".[dev]"                       # editable install + pytest
@@ -45,6 +45,8 @@ Three required env vars, read by `config.Settings` (pydantic-settings): `JENKINS
 ## Architecture
 
 **Flat tool registry.** A single module-level `FastMCP` instance lives in `server.py`. Every tool is a standalone sync function in a `tools/*.py` module, registered with `@tool()` from `server.py` — **never `@mcp.tool()`**. FastMCP runs sync tools directly on its event loop, so one blocking call (a wait, a slow log stream) froze every other request; `tool()` registers an async wrapper that runs the function in a worker thread and returns the original function, so tests still call it directly. `tests/test_mcp_protocol.py` covers this through the real MCP protocol. `tools/__init__.py` imports every module purely for its registration side effects, and `server.main()` imports `mcp_jenkins_client.tools` before `mcp.run()` — a new tool module is invisible until it is added to `tools/__init__.py`.
+
+**Server instructions.** `server.INSTRUCTIONS` is sent to the client at initialize: a short guide to the trigger → wait → find-the-failure loop. Clients that defer tool schemas show only tool names until a tool is loaded, so the docstrings are unseen when the first tool is picked; the instructions are not. Backticks in it mark tool names only — `test_instructions_name_only_registered_tools` fails if one is not a registered tool, so rename it there when renaming a tool. This is why the project ships no Claude Code skill: the instructions reach every MCP client and live next to the code.
 
 **Client lifecycle.** `server.get_jenkins_client()` lazily builds and caches a global `jenkins.Jenkins`. Tools call it per invocation rather than holding a reference. `server.reset_client()` exists for tests; the `mock_client` fixture in `tests/conftest.py` monkeypatches `server_module._jenkins_client` directly, so tools under test transparently receive a `MagicMock`.
 
