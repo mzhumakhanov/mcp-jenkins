@@ -14,7 +14,7 @@ Requires [uv](https://docs.astral.sh/uv/). `uvx` downloads the package (and Pyth
 uvx mcp-jenkins-client          # starts the server on stdio (needs the variables below)
 ```
 
-`uvx` reuses its cached copy; `uvx mcp-jenkins-client@latest` fetches the newest release.
+`uvx` can keep running a copy it cached earlier; `uvx mcp-jenkins-client@latest` always fetches the newest release.
 
 Without uv: `pipx install mcp-jenkins-client`, or `pip install mcp-jenkins-client` into a virtualenv. Both put a `mcp-jenkins-client` command on your `PATH`.
 
