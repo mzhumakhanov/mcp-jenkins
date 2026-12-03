@@ -7,6 +7,7 @@ Everything else calls tool functions directly, which cannot see how FastMCP
 schedules them — and scheduling is where the head-of-line blocking lived.
 """
 
+import contextlib
 import json
 import re
 import threading
@@ -144,6 +145,38 @@ def test_progress_only_ever_increases():
 # go quiet and stop its work: a cancelled search kept downloading an 85 MB log.
 
 
+@contextlib.asynccontextmanager
+async def _raw_session():
+    """Run the server on raw message streams and initialize it; yield send() and receive().
+
+    ClientSession cannot send a cancel at an exact moment, and it hides messages it
+    does not expect, so these tests speak JSON-RPC directly.
+    """
+    server = mcp._mcp_server
+    async with create_client_server_memory_streams() as (client, server_streams):
+        read, write = client
+
+        async def send(message: dict):
+            payload = JSONRPCMessage.model_validate({"jsonrpc": "2.0", **message})
+            await write.send(SessionMessage(payload))
+
+        async def receive() -> dict:
+            message = (await read.receive()).message
+            return message.model_dump(by_alias=True, exclude_none=True)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(server.run, *server_streams, server.create_initialization_options())
+            try:
+                await send({"id": 1, "method": "initialize", "params": {
+                    "protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "0"}}})
+                await receive()
+                await send({"method": "notifications/initialized"})
+                yield send, receive
+            finally:
+                tg.cancel_scope.cancel()
+
+
 def _cancel_probe_call():
     """Cancel a call that reports progress, right after its first update.
 
@@ -163,41 +196,21 @@ def _cancel_probe_call():
         finally:
             stopped.set()
 
-    server = mcp._mcp_server
-
     async def scenario():
-        async with create_client_server_memory_streams() as (client, server_streams):
-            read, write = client
-
-            async def send(message: dict):
-                payload = JSONRPCMessage.model_validate({"jsonrpc": "2.0", **message})
-                await write.send(SessionMessage(payload))
-
-            async def receive() -> dict:
-                message = (await read.receive()).message
-                return message.model_dump(by_alias=True, exclude_none=True)
-
-            async with anyio.create_task_group() as tg:
-                tg.start_soon(server.run, *server_streams, server.create_initialization_options())
-                await send({"id": 1, "method": "initialize", "params": {
-                    "protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
-                    "clientInfo": {"name": "test", "version": "0"}}})
-                await receive()
-                await send({"method": "notifications/initialized"})
-                await send({"id": 2, "method": "tools/call", "params": {
-                    "name": "cancel_probe", "arguments": {}, "_meta": {"progressToken": "p"}}})
-                assert (await receive())["method"] == "notifications/progress"
-                await send({"method": "notifications/cancelled", "params": {"requestId": 2}})
-                await send({"id": 3, "method": "ping"})
-                before_ping = []
-                while (message := await receive()).get("id") != 3:
-                    before_ping.append(message)
-                after_ping = []
-                with anyio.move_on_after(0.5):
-                    while True:
-                        after_ping.append(await receive())
-                worker_stopped = stopped.is_set()
-                tg.cancel_scope.cancel()
+        async with _raw_session() as (send, receive):
+            await send({"id": 2, "method": "tools/call", "params": {
+                "name": "cancel_probe", "arguments": {}, "_meta": {"progressToken": "p"}}})
+            assert (await receive())["method"] == "notifications/progress"
+            await send({"method": "notifications/cancelled", "params": {"requestId": 2}})
+            await send({"id": 3, "method": "ping"})
+            before_ping = []
+            while (message := await receive()).get("id") != 3:
+                before_ping.append(message)
+            after_ping = []
+            with anyio.move_on_after(0.5):
+                while True:
+                    after_ping.append(await receive())
+            worker_stopped = stopped.is_set()
         return before_ping, after_ping, worker_stopped
 
     try:
@@ -219,6 +232,37 @@ def test_cancelled_call_sends_no_more_progress():
 def test_cancelled_call_stops_its_work():
     *_, worker_stopped = _cancel_probe_call()
     assert worker_stopped
+
+
+def test_cancel_before_the_call_starts_keeps_the_server_running():
+    """A cancel that arrives before the call's handler has started must not stop the server.
+
+    Starting the handler replaces the request's cancel scope, so such a cancel is lost and
+    the call runs and answers, as mcp 1.x always did. Marking the request completed anyway
+    made that answer fail with "Request already responded to", which stopped the server.
+    """
+    @tool()
+    def quick_probe() -> str:
+        return "done"
+
+    async def scenario():
+        async with _raw_session() as (send, receive):
+            await send({"id": 2, "method": "tools/call", "params": {"name": "quick_probe", "arguments": {}}})
+            await send({"method": "notifications/cancelled", "params": {"requestId": 2}})
+            ids = []
+            with anyio.move_on_after(0.5):  # let the call finish: its answer is where it broke
+                while 2 not in ids:
+                    ids.append((await receive()).get("id"))
+            await send({"id": 3, "method": "ping"})
+            with anyio.fail_after(5):
+                while 3 not in ids:
+                    ids.append((await receive()).get("id"))
+            return ids
+
+    try:
+        assert 3 in anyio.run(scenario)
+    finally:
+        mcp.remove_tool("quick_probe")
 
 
 def test_search_through_the_mcp_protocol(fake):

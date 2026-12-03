@@ -74,7 +74,14 @@ async def _cancel_without_response(self: RequestResponder) -> None:
     mcp 1.x answers a cancelled request with an error. The MCP spec says not to,
     and some clients drop the connection on a response to a request they cancelled.
     mcp 2.x sends none.
+
+    A cancel that arrives before the request's handler has started is dropped, as
+    mcp 1.x drops it: starting the handler replaces the cancel scope, so the call
+    runs and answers. Marking it completed here would make that answer fail with
+    "Request already responded to", which stops the server.
     """
+    if not self._entered:
+        return
     self._cancel_scope.cancel()
     self._completed = True
 
