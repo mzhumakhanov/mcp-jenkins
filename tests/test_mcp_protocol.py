@@ -10,12 +10,18 @@ schedules them — and scheduling is where the head-of-line blocking lived.
 import json
 import re
 import threading
+import time
 from importlib.metadata import version as package_version
 from unittest.mock import MagicMock
 
 import anyio
 from mcp import ClientSession
-from mcp.shared.memory import create_connected_server_and_client_session
+from mcp.shared.memory import (
+    create_client_server_memory_streams,
+    create_connected_server_and_client_session,
+)
+from mcp.shared.message import SessionMessage
+from mcp.types import LATEST_PROTOCOL_VERSION, JSONRPCMessage
 
 import mcp_jenkins_client.tools  # noqa: F401  (registers every tool)
 from mcp_jenkins_client.server import mcp, report_progress, tool
@@ -129,6 +135,90 @@ def test_progress_only_ever_increases():
     finally:
         mcp.remove_tool("progress_probe")
     assert [value for value, _, _ in progress] == [1, 3, 5]
+
+
+# --- cancellation --------------------------------------------------------------
+#
+# Some clients drop the whole stdio connection when a response or a progress
+# notification arrives for a request they have cancelled. After a cancel, a call must
+# go quiet and stop its work: a cancelled search kept downloading an 85 MB log.
+
+
+def _cancel_probe_call():
+    """Cancel a call that reports progress, right after its first update.
+
+    Returns what the server sent after the cancel, split at the answer to a ping sent
+    right behind it (a message already on its way may arrive before that answer), and
+    whether the call's worker had stopped by the end.
+    """
+    stopped = threading.Event()
+
+    @tool()
+    def cancel_probe() -> str:
+        try:
+            for value in range(1, 500):  # safety cap: about 5 s
+                report_progress(value)
+                time.sleep(0.01)
+            return "never cancelled"
+        finally:
+            stopped.set()
+
+    server = mcp._mcp_server
+
+    async def scenario():
+        async with create_client_server_memory_streams() as (client, server_streams):
+            read, write = client
+
+            async def send(message: dict):
+                payload = JSONRPCMessage.model_validate({"jsonrpc": "2.0", **message})
+                await write.send(SessionMessage(payload))
+
+            async def receive() -> dict:
+                message = (await read.receive()).message
+                return message.model_dump(by_alias=True, exclude_none=True)
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(server.run, *server_streams, server.create_initialization_options())
+                await send({"id": 1, "method": "initialize", "params": {
+                    "protocolVersion": LATEST_PROTOCOL_VERSION, "capabilities": {},
+                    "clientInfo": {"name": "test", "version": "0"}}})
+                await receive()
+                await send({"method": "notifications/initialized"})
+                await send({"id": 2, "method": "tools/call", "params": {
+                    "name": "cancel_probe", "arguments": {}, "_meta": {"progressToken": "p"}}})
+                assert (await receive())["method"] == "notifications/progress"
+                await send({"method": "notifications/cancelled", "params": {"requestId": 2}})
+                await send({"id": 3, "method": "ping"})
+                before_ping = []
+                while (message := await receive()).get("id") != 3:
+                    before_ping.append(message)
+                after_ping = []
+                with anyio.move_on_after(0.5):
+                    while True:
+                        after_ping.append(await receive())
+                worker_stopped = stopped.is_set()
+                tg.cancel_scope.cancel()
+        return before_ping, after_ping, worker_stopped
+
+    try:
+        return anyio.run(scenario)
+    finally:
+        mcp.remove_tool("cancel_probe")
+
+
+def test_cancelled_call_gets_no_response():
+    before_ping, after_ping, _ = _cancel_probe_call()
+    assert [m for m in before_ping + after_ping if m.get("id") == 2] == []
+
+
+def test_cancelled_call_sends_no_more_progress():
+    _, after_ping, _ = _cancel_probe_call()
+    assert after_ping == []
+
+
+def test_cancelled_call_stops_its_work():
+    *_, worker_stopped = _cancel_probe_call()
+    assert worker_stopped
 
 
 def test_search_through_the_mcp_protocol(fake):

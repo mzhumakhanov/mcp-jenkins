@@ -3,12 +3,15 @@
 
 import contextvars
 import functools
+import math
+import threading
 from importlib.metadata import PackageNotFoundError, version
 
 import anyio
 import anyio.from_thread
 import jenkins
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.session import RequestResponder
 from mcp_jenkins_client.config import Settings
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTimeoutError
@@ -44,17 +47,39 @@ except PackageNotFoundError:  # imported from a source tree that was never insta
 _progress_sender: contextvars.ContextVar = contextvars.ContextVar("_progress_sender", default=None)
 
 
+class CallCancelled(BaseException):
+    """Raised by report_progress in a tool's worker thread once the client cancelled the call.
+
+    A BaseException, like asyncio.CancelledError, so ``except Exception`` cannot stop
+    it unwinding the tool: a log reader that leaves ends a download no one else reads.
+    """
+
+
 def report_progress(progress: float, total: float | None = None, message: str | None = None) -> None:
     """Send an MCP progress notification for the tool call running in this thread.
 
     Long calls that stay silent look dead to the client, which aborts them.
     A value not larger than the last one sent for this call is skipped. A no-op
     when the tool was called directly (tests, scripts) or the client sent no
-    progress token.
+    progress token. Raises CallCancelled once the client has cancelled the call.
     """
     send = _progress_sender.get()
     if send is not None:
         send(progress, total, message)
+
+
+async def _cancel_without_response(self: RequestResponder) -> None:
+    """Handle notifications/cancelled: stop the request and send nothing back.
+
+    mcp 1.x answers a cancelled request with an error. The MCP spec says not to,
+    and some clients drop the connection on a response to a request they cancelled.
+    mcp 2.x sends none.
+    """
+    self._cancel_scope.cancel()
+    self._completed = True
+
+
+RequestResponder.cancel = _cancel_without_response
 
 
 def tool():
@@ -64,22 +89,38 @@ def tool():
     (wait_for_build sleeping between polls, a slow log stream) stalled every
     other request until it returned. The function itself is returned unchanged,
     so tests and scripts keep calling it directly.
+
+    A cancelled call returns at once and sends nothing more: progress goes out
+    through a task inside the request's cancel scope. The worker thread cannot be
+    killed; its next report_progress raises CallCancelled.
     """
     def decorator(fn):
         @functools.wraps(fn)  # FastMCP reads the signature through __wrapped__
         async def run_in_thread(**kwargs):
             ctx = mcp.get_context()
+            cancelled = threading.Event()
+            updates_in, updates_out = anyio.create_memory_object_stream(math.inf)
             last = None  # MCP progress must increase; one call may report from two places
 
             def send(progress, total, message):
                 nonlocal last
+                if cancelled.is_set():
+                    raise CallCancelled
                 if last is not None and progress <= last:
                     return
                 last = progress
                 try:
-                    anyio.from_thread.run(ctx.report_progress, progress, total, message)
+                    anyio.from_thread.run_sync(updates_in.send_nowait, (progress, total, message))
                 except Exception:
                     pass  # best-effort: a lost progress update must not fail the call
+
+            async def relay():
+                async with updates_out:
+                    async for update in updates_out:
+                        try:
+                            await ctx.report_progress(*update)
+                        except Exception:
+                            pass
 
             def call():
                 token = _progress_sender.set(send)
@@ -88,7 +129,15 @@ def tool():
                 finally:
                     _progress_sender.reset(token)
 
-            return await anyio.to_thread.run_sync(call)
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(relay)
+                try:
+                    return await anyio.to_thread.run_sync(call, abandon_on_cancel=True)
+                except anyio.get_cancelled_exc_class():
+                    cancelled.set()
+                    raise
+                finally:
+                    updates_in.close()  # relay sends what is queued, then ends
 
         mcp.add_tool(run_in_thread)
         return fn
