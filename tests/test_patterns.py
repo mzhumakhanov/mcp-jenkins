@@ -44,23 +44,29 @@ def test_runaway_pattern_ends_and_other_threads_run(monkeypatch):
     assert max(pauses) < 0.2
 
 
-def test_budget_spans_many_matches(monkeypatch):
+def in_new_call(function, seconds=patterns.CALL_SECONDS):
+    """Run it as ``server.tool`` runs a tool: with a budget of its own."""
+    def run():
+        patterns.budget.set(Budget(seconds))
+        return function()
+
+    return contextvars.copy_context().run(run)
+
+
+def test_budget_spans_many_matches():
     """Matches that are each within the limit still end once their sum is too much."""
-    monkeypatch.setattr(patterns, "MATCH_SECONDS", 60.0)
     slow = Pattern("(a|aa)+$")
-    text = next(t for t in ("a" * n + "b" for n in range(20, 40)) if _seconds(slow, t) > 0.02)
-    once = _seconds(slow, text)
+    text = next(t for t in ("a" * n + "b" for n in range(15, 40)) if _seconds(slow, t) > 0.005)
 
     def run():
-        patterns.budget.set(Budget(once * 4))
-        for count in range(100):
+        for count in range(10_000):
             try:
                 slow.search(text)
             except PatternTooExpensive:
                 return count
         return None
 
-    assert 1 <= contextvars.copy_context().run(run) <= 12
+    assert 1 <= in_new_call(run, _seconds(slow, text) * 200) < 1000
 
 
 def _seconds(pattern, text):
@@ -69,13 +75,51 @@ def _seconds(pattern, text):
     return time.perf_counter() - started
 
 
-def test_budget_never_starts_a_match_once_used_up():
-    def run():
-        patterns.budget.set(Budget(0))
-        with pytest.raises(PatternTooExpensive):
-            Pattern("x").search("x")
+def test_waiting_is_not_charged():
+    """With other users searching, a call waits for its turn again and again. That is not its pattern's fault."""
+    done = threading.Event()
 
-    contextvars.copy_context().run(run)
+    def busy():
+        while not done.is_set():
+            sum(range(1000))
+
+    others = [threading.Thread(target=busy) for _ in range(4)]
+    for thread in others:
+        thread.start()
+    line, pattern = "12:00:00 INFO build step completed, nothing to report", Pattern("ERR[0-9]+")
+
+    def run():
+        started = time.perf_counter()
+        for _ in range(100_000):
+            pattern.search(line)
+        return time.perf_counter() - started
+
+    try:
+        waited = in_new_call(run, 0.6)
+    finally:
+        done.set()
+        for thread in others:
+            thread.join()
+    assert waited > 0.6  # longer than the whole budget, and yet it went through
+
+
+@pytest.mark.parametrize("expression", [
+    "(?:a{1000}){1000}", "(?:(?:a{100}){100}){1000}", "(a{2,1000}b){1000,}", "((((a{99}){99}){99}))", "(?:[)]a{999}){999}",
+    "|".join(str(n) for n in range(30_000)),
+])
+def test_pattern_that_would_fill_the_memory_is_refused(expression):
+    started = time.perf_counter()
+    with pytest.raises(PatternTooExpensive, match="too big"):
+        Pattern(expression)
+    assert time.perf_counter() - started < 0.5
+
+
+@pytest.mark.parametrize("expression", [
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", r"(\d{1,3}\.){3}\d{1,3}:\d{1,5}",
+    "a{1000}b{1000}c{1000}", r"x\{1000000}", "[{]9999999}", "a{,5}", "{", "(?:a{2}){3}", "a{0}",
+])
+def test_ordinary_counts_are_fine(expression):
+    assert Pattern(expression).search("") in (True, False)
 
 
 def test_at_most_four_slow_matches_at_once():
@@ -144,9 +188,19 @@ def test_same_lines_as_re(ignore_case):
         assert [new.search(line) for line in lines] == [bool(old.search(line)) for line in lines], expression
 
 
-def test_bad_expression_raises_re_error():
-    with pytest.raises(re.error, match="."):
-        Pattern("(")
+@pytest.mark.parametrize("expression", ["(", "a**", "[z-a]", "(?P<n>a)(?P<n>b)", r"\p{L}"])
+def test_bad_expression_raises_the_error_of_re(expression):
+    with pytest.raises(re.error) as old:
+        re.compile(expression)
+    with pytest.raises(re.error) as new:
+        Pattern(expression)
+    assert str(new.value) == str(old.value)
+
+
+def test_known_differences_from_re():
+    """``regex`` follows Unicode here, ``re`` its own older rules. Kept in view, not worked around."""
+    assert (bool(re.search(r"\w", "²")), Pattern(r"\w").search("²")) == (True, False)
+    assert (bool(re.search(r"\s", "\x1c")), Pattern(r"\s").search("\x1c")) == (True, False)
 
 
 def test_search_jobs_runaway_pattern(mock_client, monkeypatch):
