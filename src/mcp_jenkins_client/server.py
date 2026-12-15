@@ -83,8 +83,11 @@ def check_cancelled() -> None:
         raise CallCancelled
 
 
+_cancel_with_response = RequestResponder.cancel
+
+
 async def _cancel_without_response(self: RequestResponder) -> None:
-    """Handle notifications/cancelled: stop the request and send nothing back.
+    """Handle notifications/cancelled: stop the request and, over stdio, send nothing back.
 
     mcp 1.x answers a cancelled request with an error. The MCP spec says not to,
     and some clients drop the connection on a response to a request they cancelled.
@@ -94,9 +97,13 @@ async def _cancel_without_response(self: RequestResponder) -> None:
     mcp 1.x drops it: starting the handler replaces the cancel scope, so the call
     runs and answers. Marking it completed here would make that answer fail with
     "Request already responded to", which stops the server.
+
+    Over HTTP the answer is what ends the HTTP request: without one it stays open.
     """
     if not self._entered:
         return
+    if getattr(self.message_metadata, "request_context", None) is not None:
+        return await _cancel_with_response(self)
     self._cancel_scope.cancel()
     self._completed = True
 
@@ -222,6 +229,10 @@ def serve_many_users(settings: ServerSettings) -> None:
     """From now on ``get_jenkins_client`` gives each call its own caller's client."""
     global _clients
     _clients = ClientStore(lambda caller: _connect(settings, caller.username, caller.token))
+
+
+def serves_many_users() -> bool:
+    return _clients is not None
 
 
 def get_jenkins_client() -> jenkins.Jenkins:

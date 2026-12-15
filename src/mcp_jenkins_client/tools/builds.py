@@ -4,7 +4,9 @@
 import base64
 import json
 import re
+import threading
 import time
+from contextlib import closing
 
 import requests as req_lib
 
@@ -12,7 +14,7 @@ from mcp_jenkins_client import log_search
 from mcp_jenkins_client.build_ref import resolve_build_number, with_build_number
 from mcp_jenkins_client.log_lines import utf8_boundary
 from mcp_jenkins_client.log_text import log_chunks
-from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress
+from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress, serves_many_users
 from mcp_jenkins_client.pagination import build_url, job_url
 
 # A single tool result larger than this reliably blows the MCP client's token
@@ -536,20 +538,41 @@ def delete_build(job_name: str, build_number: int) -> str:
     return json.dumps({"result": True})
 
 
+# A server for many users holds artifacts of all of them in memory, several times over while
+# it answers, and clients over HTTP drop large answers anyway.
+ARTIFACT_MAX_BYTES = 5 * 1024 * 1024
+_artifact_slots = threading.BoundedSemaphore(4)
+
+
+def _read_artifact(response) -> bytes:
+    content = bytearray()
+    declared = int(response.headers.get("Content-Length") or 0)
+    for chunk in () if declared > ARTIFACT_MAX_BYTES else response.iter_content(64 * 1024):
+        content += chunk
+        if len(content) > ARTIFACT_MAX_BYTES:
+            break
+    if max(declared, len(content)) > ARTIFACT_MAX_BYTES:
+        raise ValueError(f"the artifact is larger than {ARTIFACT_MAX_BYTES >> 20} MiB, the most this server returns")
+    return bytes(content)
+
+
 @tool()
 def get_build_artifact(job_name: str, build_number: int | str, artifact_path: str) -> str:
     """Download a build artifact by its relative path. Returns text content directly, or base64-encoded content for binary files."""
     build_number, timestamp = resolve_build_number(job_name, build_number)
     client = get_jenkins_client()
-    url = build_url(job_name, build_number, f"artifact/{artifact_path}")
-    response = client.jenkins_request(req_lib.Request("GET", url))
+    request = req_lib.Request("GET", build_url(job_name, build_number, f"artifact/{artifact_path}"))
+    if serves_many_users():
+        with _artifact_slots, closing(client.jenkins_request(request, stream=True)) as response:
+            content = _read_artifact(response)
+    else:
+        content = client.jenkins_request(request).content
     try:
-        response.content.decode("utf-8")
-        return response.text
+        return content.decode("utf-8")
     except UnicodeDecodeError:
         result = {
             "encoding": "base64",
-            "content": base64.b64encode(response.content).decode("ascii"),
+            "content": base64.b64encode(content).decode("ascii"),
         }
         return json.dumps(with_build_number(result, build_number, timestamp))
 

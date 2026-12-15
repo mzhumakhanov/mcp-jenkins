@@ -176,3 +176,16 @@ def test_copy_removed_under_a_download_fails_a_joining_reader_cleanly(fake):
             with pytest.raises(RuntimeError, match="log cache copy was removed; retry"):
                 b"".join(joining)
         assert b"".join(first) == fake.sends(fake.raw)
+
+
+def test_cache_comes_back_after_ten_minutes(fake, monkeypatch, tmp_path):
+    """One full disk must not turn the cache off for good in a server that runs for months."""
+    now = [1000.0]
+    monkeypatch.setattr(log_text, "_now", lambda: now[0])
+    with monkeypatch.context() as broken:
+        broken.setenv("XDG_CACHE_HOME", str(tmp_path / "file" / "below"))
+        (tmp_path / "file").write_text("not a directory")
+        assert log_text.cache_dir() is None
+    assert log_text.cache_dir() is None
+    now[0] += 601
+    assert log_text.cache_dir() is not None

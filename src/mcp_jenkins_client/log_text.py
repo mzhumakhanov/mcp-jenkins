@@ -46,13 +46,18 @@ OVERLAP = 72 * 1024  # an estimate resumes this far before its lower bound
 NEEDLES = (4 * 1024, 64 * 1024)  # tails of the copy looked for in the overlap, in turn
 _CONTINUATION = bytes(range(0x80, 0xC0))  # UTF-8 bytes that start no character
 
-# Guards _downloads. In this process a copy file changes only under it, so a reader
-# that opens a copy under it sees the copy its download started from.
+# Guards _downloads. In this process a copy file changes only under it.
 _lock = threading.Lock()
-_downloads: dict[Path, "_Download"] = {}
-# Set once, by a cache error; a lone bool needs no lock. A reader racing the switch
-# may still start one cached download, which fails or works like any other.
-_cache_off = False
+# Per Jenkins client, which is per user: a download runs with the credentials of the user
+# it is for, and its error is that user's. Two users' downloads of one log relate like two
+# processes': the copy either leaves is whole, and a shorter one never replaces a longer.
+_downloads: dict[tuple[object, Path], "_Download"] = {}
+# After a cache error: when to try again (``_now``), else False. A lone value needs no lock.
+# A reader racing the switch may still start one cached download, which fails or works
+# like any other.
+_cache_off: float | bool = False
+CACHE_OFF_SECONDS = 600
+_now = time.monotonic
 
 
 def lower_bound(start: int, nbytes: int, continuation_bytes: int, crlf: int) -> tuple[int, int]:
@@ -71,9 +76,9 @@ def build_key(job_name: str, build_number: int, timestamp: int) -> str:
 
 
 def _turn_cache_off(error: Exception) -> None:
-    """For the rest of the process; stdout is the MCP channel, so this goes to stderr."""
+    """For a while; stdout is the MCP channel, so this goes to stderr."""
     global _cache_off
-    _cache_off = True
+    _cache_off = _now() + CACHE_OFF_SECONDS
     print(f"mcp-jenkins-client: log cache off: {error}", file=sys.stderr)
 
 
@@ -90,7 +95,7 @@ def _cache_write() -> Iterator[None]:
 def cache_dir() -> Path | None:
     """The copies' directory, created and private to this user, or ``None`` when the
     cache is off. A directory owned by someone else turns it off (POSIX only)."""
-    if _cache_off or ServerSettings().jenkins_log_cache_mb == 0:
+    if (_cache_off and _now() < _cache_off) or ServerSettings().jenkins_log_cache_mb == 0:
         return None
     try:
         base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
@@ -238,7 +243,7 @@ def log_chunks(
 
 
 class _Download:
-    """A build's one active download in this process: a thread appending to a temp file.
+    """A build's one active download for a user: a thread appending to a temp file.
 
     The temp file holds new text at the same offsets as in the copy; the copy's own
     text is left out (readers read it from the copy) and written in only when saving.
@@ -249,13 +254,14 @@ class _Download:
     that waits for ``done``, when the copy is saved, and resumes from it.
     """
 
-    def __init__(self, url: str, path: Path):
+    def __init__(self, client, url: str, path: Path):
         self.cond = threading.Condition()
         self.readers = 1  # the reader starting it, counted before the thread runs
         self.copy_len = self.published = 0
         self.done = self.finished = self.stopped = False
         self.error: BaseException | None = None
-        self._url, self._path = url, path
+        # The thread has no MCP request, so it cannot ask who the user is.
+        self._client, self._url, self._path = client, url, path
         self._copy, self._header, self._copy_size = _open_copy(path)
         self._broken: Exception | None = None  # the stream's error, raised once saved
         self._saved: int | None = None  # text length of the copy this download swapped in
@@ -319,7 +325,7 @@ class _Download:
         responses.close()
         request = requests.Request("GET", self._url, params={"start": start})
         self._response = responses.enter_context(
-            closing(get_jenkins_client().jenkins_request(request, stream=True))
+            closing(self._client.jenkins_request(request, stream=True))
         )
         self._size = int(self._response.headers["X-Text-Size"])
         self._got = _Received(0 if self._size < start else start)
@@ -452,7 +458,7 @@ class _Download:
             return finished
         finally:
             with _lock:  # leave the registry as the copy changes: later readers see the result
-                del _downloads[self._path]
+                del _downloads[self._client, self._path]
                 if self._copy is not None:
                     self._copy.close()
                     self._copy = None
@@ -503,6 +509,7 @@ class LogReader:
                 fh.close()
 
     def _open(self, url: str, path: Path) -> Iterator[bytes]:
+        client = get_jenkins_client()
         while True:
             with _lock:
                 self._copy, header, size = _open_copy(path)
@@ -511,9 +518,10 @@ class LogReader:
                     if header["finished"]:
                         self.length, self.finished = size, True
                         return self._read(self._start, size, size)
-                download = _downloads.get(path)
+                download = _downloads.get((client, path))
                 if download is None:
-                    self._download = _downloads[path] = _Download(url, path)  # counts this reader
+                    download = _Download(client, url, path)  # counts this reader
+                    self._download = _downloads[client, path] = download
                 else:
                     with download.cond:  # joining before the download stops cancels the stop
                         if not download.stopped:

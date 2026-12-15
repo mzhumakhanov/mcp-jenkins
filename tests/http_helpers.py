@@ -30,6 +30,8 @@ class JenkinsServer:
         self.fail_for: set[str] = set()  # users whose log download breaks off
         self.files: dict[str, tuple[bytes, bool]] = {}  # artifact -> (content, send its length?)
         self.sent = 0  # artifact bytes
+        self.sending = self.most_sending = 0  # artifacts at the same time
+        self.lock = threading.Lock()
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -110,7 +112,17 @@ class JenkinsServer:
         http.wfile.write(body[half:])
 
     def _file(self, http, name):
-        content, sends_length = self.files[name]
+        with self.lock:
+            self.sending += 1
+            self.most_sending = max(self.most_sending, self.sending)
+        try:
+            self._send_file(http, *self.files[name])
+        finally:
+            with self.lock:
+                self.sending -= 1
+
+    def _send_file(self, http, content, sends_length):
+        time.sleep(0.05)
         http.send_response(200)
         if sends_length:
             http.send_header("Content-Length", str(len(content)))

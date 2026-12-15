@@ -248,3 +248,135 @@ def test_dropped_client_finishes_its_call(url, jenkins):
     server_module._clients.drop_all()
     call.join()
     assert json.loads(answers[0])["timed_out"] is True
+
+
+# --- logs, artifacts, cancel
+
+LOG = b"".join(b"line %d of the log\n" % i for i in range(20_000))
+
+
+def console(client: Mcp, build: int = 2, offset: int = 0) -> str:
+    text = client.text("get_build_console_output", {"job_name": "my-job", "build_number": build, "offset": offset})
+    return json.loads(text)["output"] if text.startswith("{") else text
+
+
+def downloads(jenkins) -> list[str]:
+    return [user for _, path, user in jenkins.seen if "/logText/" in path]
+
+
+def test_each_user_downloads_with_their_own_token(url, jenkins):
+    jenkins.logs[2], jenkins.gate = LOG, threading.Event()
+    answers = {}
+    readers = [threading.Thread(target=lambda user=user: answers.update({user: Mcp(url, user).open().text(
+        "search_build_console", {"job_name": "my-job", "build_number": 2, "pattern": "line 19999 "})}))
+        for user in ("alice", "bob")]
+    for reader in readers:
+        reader.start()
+    assert wait_until(lambda: len(downloads(jenkins)) == 2)  # both run at the same time
+    jenkins.gate.set()
+    for reader in readers:
+        reader.join()
+    assert sorted(downloads(jenkins)) == ["alice", "bob"]
+    for user in ("alice", "bob"):
+        [match] = json.loads(answers[user])["matches"]
+        assert match["line"] == "line 19999 of the log"
+        assert match["line_number"] == 20_000
+
+
+def test_a_failed_download_stays_with_its_user(url, jenkins):
+    jenkins.logs[2], jenkins.gate, jenkins.fail_for = LOG, threading.Event(), {"alice"}
+    answers = {}
+    readers = [threading.Thread(target=lambda user=user: answers.update({user: Mcp(url, user).open().call(
+        "search_build_console", {"job_name": "my-job", "build_number": 2, "pattern": "line 19999 "})[1]["result"]}))
+        for user in ("alice", "bob")]
+    for reader in readers:
+        reader.start()
+    assert wait_until(lambda: len(downloads(jenkins)) == 2)
+    jenkins.gate.set()
+    for reader in readers:
+        reader.join()
+    assert answers["alice"]["isError"] is True
+    assert json.loads(answers["bob"]["content"][0]["text"])["total_matches"] == 1
+
+
+def test_a_saved_copy_is_shared_after_an_access_check(url, jenkins):
+    jenkins.logs[2], jenkins.hidden = LOG, {"carol"}
+    first = console(Mcp(url, "alice").open())
+    assert wait_until(lambda: downloads(jenkins) == ["alice"])
+    time.sleep(0.3)  # the copy is saved after the answer
+    console(Mcp(url, "alice").open(), offset=len(LOG) - 100)
+    jenkins.seen.clear()
+    assert console(Mcp(url, "bob").open()) == first
+    assert downloads(jenkins) == []
+    assert jenkins.users("/job/my-job/2/api/json") == {"bob"}
+    refused = console(Mcp(url, "carol").open())
+    assert "line 1 " not in refused and "line 1 " in first
+
+
+@pytest.mark.parametrize("sends_length", [True, False])
+def test_artifact_over_5_mib_is_refused_before_loading(url, jenkins, sends_length):
+    jenkins.files = {"big.bin": (b"\xff" * (64 << 20), sends_length), "ok.bin": (b"\xff" * (5 << 20), sends_length)}
+    client = Mcp(url, "alice").open()
+    arguments = {"job_name": "my-job", "build_number": 1, "artifact_path": "big.bin"}
+    _, message = client.call("get_build_artifact", arguments)
+    assert message["result"]["isError"] is True
+    assert "larger than 5 MiB" in message["result"]["content"][0]["text"]
+    time.sleep(0.2)
+    assert jenkins.sent < 16 << 20  # it hung up early
+    assert json.loads(client.text("get_build_artifact", {**arguments, "artifact_path": "ok.bin"}))["encoding"] == "base64"
+
+
+def test_text_artifact_keeps_its_characters(url, jenkins):
+    jenkins.files = {"report.txt": ("ошибка é\n".encode(), True)}
+    assert Mcp(url, "alice").open().text("get_build_artifact", {
+        "job_name": "my-job", "build_number": 1, "artifact_path": "report.txt"}) == "ошибка é\n"
+
+
+def test_cancelled_call_is_answered_and_ends(url, jenkins):
+    """Over HTTP the answer closes the request; unanswered, every cancelled call kept one open."""
+    alice, done = Mcp(url, "alice").open(), []
+    call = threading.Thread(target=lambda: done.append(alice.call("wait_for_build", {
+        "job_name": "my-job", "build_number": 1, "timeout_seconds": 30, "poll_interval_seconds": 1}, id=9)))
+    call.start()
+    assert wait_until(lambda: jenkins.users("/job/my-job/1/"))
+    assert Mcp(url, "alice").post({"method": "notifications/cancelled", "params": {"requestId": 9}},
+                                  session=alice.session).status_code == 202
+    call.join(3)
+    assert not call.is_alive()
+    time.sleep(1.5)  # a poll that was already due
+    polls = len(jenkins.seen)
+    time.sleep(2.5)
+    assert len(jenkins.seen) == polls
+    assert whoami(alice) == "alice"  # the session lives on
+
+
+def test_two_downloads_of_one_log_leave_one_whole_copy(url, jenkins):
+    """bob needs only the start and stops early: his short copy must never replace alice's whole one."""
+    alice, bob, carol = (Mcp(url, user).open() for user in ("alice", "bob", "carol"))
+    for build in range(2, 8):
+        jenkins.logs[build], jenkins.gate = LOG, threading.Event()
+        whole = threading.Thread(target=alice.text, args=("search_build_console", {
+            "job_name": "my-job", "build_number": build, "pattern": "line 19999 "}))
+        whole.start()
+        start = threading.Thread(target=console, args=(bob, build))
+        start.start()
+        assert wait_until(lambda: len([p for _, p, _ in jenkins.seen if f"/{build}/logText/" in p]) == 2)
+        jenkins.gate.set()
+        whole.join()
+        start.join()
+        time.sleep(0.2)  # copies are saved after the answer
+        jenkins.seen.clear()
+        assert "line 19999 of the log" in console(carol, build, len(LOG) - 50)
+        assert downloads(jenkins) == []
+
+
+def test_four_artifacts_at_a_time(url, jenkins):
+    jenkins.files = {"a.txt": (b"x", True)}
+    clients = [Mcp(url, f"user{i}").open() for i in range(10)]
+    calls = [threading.Thread(target=client.text, args=("get_build_artifact", {
+        "job_name": "my-job", "build_number": 1, "artifact_path": "a.txt"})) for client in clients]
+    for call in calls:
+        call.start()
+    for call in calls:
+        call.join()
+    assert jenkins.most_sending == 4

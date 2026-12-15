@@ -130,6 +130,36 @@ For the Docker image, the client starts a container for each session:
 - Add `"-v", "mcp-jenkins-cache:/root/.cache/mcp-jenkins-client"` to `args` to keep the [log cache](#log-cache) across sessions; without it each container starts with an empty cache.
 - Inside the container, `localhost` is the container itself. For a Jenkins on your own machine, use `http://host.docker.internal:8080` (on Linux, also add `"--add-host=host.docker.internal:host-gateway"` to `args`).
 
+### One server for many users (HTTP)
+
+A shared server for a team: one process, and every call runs with the caller's own Jenkins account.
+
+```bash
+MCP_TRANSPORT=http MCP_HOST=0.0.0.0 MCP_PORT=8000 \
+MCP_ALLOWED_HOSTS=mcp-jenkins.example.com:8000 \
+JENKINS_URL=https://jenkins.example.com mcp-jenkins-client
+```
+
+| Variable | Description |
+|----------|-------------|
+| `MCP_TRANSPORT` | `stdio` (default, one user) or `http` (streamable HTTP at `/mcp`) |
+| `MCP_HOST`, `MCP_PORT` | Where it listens (default `127.0.0.1`, `8000`) |
+| `MCP_ALLOWED_HOSTS` | `Host` headers to accept, comma-separated, with the port if clients send it; every other one is refused |
+
+Each client sends its user's credentials with **every** request:
+
+```
+X-Jenkins-Username: your-username
+X-Jenkins-Token: your-api-token
+```
+
+- The headers carry API tokens. Keep the server on a private network or put TLS in front of it.
+- `JENKINS_USERNAME` and `JENKINS_API_TOKEN` must not be set: the server refuses to start, so no call can fall back to a shared account. A call without credentials gets an error; listing the tools needs none.
+- A session belongs to the user who opened it. Anybody else gets a 404 on it.
+- Build logs in the [log cache](#log-cache) are shared between users, but only after Jenkins has shown the build to the user who asks.
+- Limits that apply only here: an artifact may have at most 5 MiB.
+- `GET /health` answers `ok` while the server runs. It does not ask Jenkins.
+
 ## Available Tools (54)
 
 ### Jobs (14 tools)
