@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
 # SPDX-License-Identifier: MIT
 
-from typing import Literal
-
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -20,8 +18,7 @@ class ServerSettings(BaseSettings):
     jenkins_log_cache_mb: int = 1024
     # Retries for transient failures (502/503/504, refused connections); 0 disables.
     jenkins_retries: int = 3
-    # "stdio" serves one user; "http" many, each with the credentials of their requests.
-    mcp_transport: Literal["stdio", "http"] = "stdio"
+    # With MCP_TRANSPORT=http: one server for many users, see http_mode.py.
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8000
     mcp_allowed_hosts: str = ""  # Host headers to accept, comma-separated

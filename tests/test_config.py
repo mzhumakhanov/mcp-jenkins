@@ -44,5 +44,5 @@ def test_server_settings_need_no_credentials(monkeypatch):
     monkeypatch.delenv("JENKINS_USERNAME", raising=False)
     monkeypatch.delenv("JENKINS_API_TOKEN", raising=False)
     settings = ServerSettings()
-    assert (settings.mcp_transport, settings.mcp_host, settings.mcp_port) == ("stdio", "127.0.0.1", 8000)
+    assert (settings.mcp_host, settings.mcp_port, settings.mcp_allowed_hosts) == ("127.0.0.1", 8000, "")
     assert not hasattr(settings, "jenkins_api_token")

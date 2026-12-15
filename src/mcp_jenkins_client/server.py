@@ -4,6 +4,8 @@
 import contextvars
 import functools
 import math
+import os
+import sys
 import threading
 from importlib.metadata import PackageNotFoundError, version
 
@@ -12,7 +14,8 @@ import anyio.from_thread
 import jenkins
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.session import RequestResponder
-from mcp_jenkins_client.config import Settings
+from mcp_jenkins_client.config import ServerSettings, Settings
+from mcp_jenkins_client.http_mode import ClientStore, caller_of
 from mcp_jenkins_client.patterns import Budget, budget
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTimeoutError
@@ -204,21 +207,43 @@ def mount_adapter(client: jenkins.Jenkins, retries: int) -> None:
     client._session.mount("http://", adapter)
 
 
-_jenkins_client: jenkins.Jenkins | None = None
+def _connect(settings: ServerSettings, username: str, token: str) -> jenkins.Jenkins:
+    client = jenkins.Jenkins(
+        settings.jenkins_url, username=username, password=token, timeout=settings.jenkins_timeout)
+    mount_adapter(client, settings.jenkins_retries)
+    return client
+
+
+_jenkins_client: jenkins.Jenkins | None = None  # the one user of a stdio server
+_clients: ClientStore[jenkins.Jenkins] | None = None  # the users of an HTTP server; then the one above is not used
+
+
+def serve_many_users(settings: ServerSettings) -> None:
+    """From now on ``get_jenkins_client`` gives each call its own caller's client."""
+    global _clients
+    _clients = ClientStore(lambda caller: _connect(settings, caller.username, caller.token))
 
 
 def get_jenkins_client() -> jenkins.Jenkins:
+    """The client of the user this tool call is for.
+
+    Only for the thread that runs the tool. A thread a tool starts has no request: hand
+    it the client.
+    """
     global _jenkins_client
+    if _clients is not None:
+        try:
+            request = mcp.get_context().request_context.request
+        except ValueError:  # outside of a request
+            request = None
+        caller = caller_of(request.headers) if request is not None else None
+        if caller is None:
+            raise RuntimeError("No Jenkins credentials in this request: "
+                               "add your Jenkins username and API token.")
+        return _clients.get(caller)
     if _jenkins_client is None:
         settings = Settings()
-        client = jenkins.Jenkins(
-            settings.jenkins_url,
-            username=settings.jenkins_username,
-            password=settings.jenkins_api_token,
-            timeout=settings.jenkins_timeout,
-        )
-        mount_adapter(client, settings.jenkins_retries)
-        _jenkins_client = client
+        _jenkins_client = _connect(settings, settings.jenkins_username, settings.jenkins_api_token)
     return _jenkins_client
 
 
@@ -229,4 +254,16 @@ def reset_client() -> None:
 
 def main():
     import mcp_jenkins_client.tools  # noqa: F401
-    mcp.run()
+
+    transport = os.environ.get("MCP_TRANSPORT") or "stdio"
+    if transport == "stdio":
+        return mcp.run()
+    try:
+        if transport != "http":
+            raise ValueError(f"MCP_TRANSPORT must be stdio or http, not {transport!r}")
+        from mcp_jenkins_client import http_mode
+        web = http_mode.make_server(mcp, ServerSettings())
+    except ValueError as exc:  # a settings error, too
+        print(f"mcp-jenkins-client: {exc}", file=sys.stderr)
+        raise SystemExit(2) from None
+    anyio.run(http_mode.run, web)

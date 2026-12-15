@@ -10,11 +10,12 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp>=1.27.0,<2",
+    "mcp>=1.30.0,<2",  # 1.30 ties a session to its caller
     "python-jenkins>=1.8.0",
     "pydantic-settings>=2.0.0",
     "requests>=2.28.0",
     "regex>=2024.4.16",
+    "uvicorn>=0.31.1",
     # 2.x raises on a body shorter than its Content-Length; the log store relies on it.
     "urllib3>=2",
 ]
