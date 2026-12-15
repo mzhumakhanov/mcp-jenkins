@@ -1,13 +1,18 @@
 # SPDX-FileCopyrightText: 2026 mcp-jenkins-client contributors
 # SPDX-License-Identifier: MIT
 
-from pydantic_settings import BaseSettings
+from typing import Literal
+
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-class Settings(BaseSettings):
+class ServerSettings(BaseSettings):
+    """Everything but the user's credentials."""
+
+    # A validation error prints its input otherwise, and that can be a token.
+    model_config = SettingsConfigDict(hide_input_in_errors=True)
+
     jenkins_url: str
-    jenkins_username: str
-    jenkins_api_token: str
     # Per-request HTTP timeout in seconds (connect, and each read while streaming).
     # python-jenkins otherwise never times out, so a stalled server hangs a call.
     jenkins_timeout: float = 60.0
@@ -15,3 +20,13 @@ class Settings(BaseSettings):
     jenkins_log_cache_mb: int = 1024
     # Retries for transient failures (502/503/504, refused connections); 0 disables.
     jenkins_retries: int = 3
+    # "stdio" serves one user; "http" many, each with the credentials of their requests.
+    mcp_transport: Literal["stdio", "http"] = "stdio"
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = 8000
+    mcp_allowed_hosts: str = ""  # Host headers to accept, comma-separated
+
+
+class Settings(ServerSettings):
+    jenkins_username: str
+    jenkins_api_token: str

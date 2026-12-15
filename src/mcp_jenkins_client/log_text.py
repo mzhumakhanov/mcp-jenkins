@@ -33,7 +33,7 @@ from pathlib import Path
 
 import requests
 
-from mcp_jenkins_client.config import Settings
+from mcp_jenkins_client.config import ServerSettings
 from mcp_jenkins_client.pagination import build_url
 from mcp_jenkins_client.server import get_jenkins_client, report_progress
 
@@ -90,7 +90,7 @@ def _cache_write() -> Iterator[None]:
 def cache_dir() -> Path | None:
     """The copies' directory, created and private to this user, or ``None`` when the
     cache is off. A directory owned by someone else turns it off (POSIX only)."""
-    if _cache_off or Settings().jenkins_log_cache_mb == 0:
+    if _cache_off or ServerSettings().jenkins_log_cache_mb == 0:
         return None
     try:
         base = os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache"
@@ -406,7 +406,7 @@ class _Download:
         whether the log is complete."""
         saved = None  # text length of a temp file that became a whole copy
         try:
-            cap = Settings().jenkins_log_cache_mb * 1024 * 1024
+            cap = ServerSettings().jenkins_log_cache_mb * 1024 * 1024
             with ExitStack() as responses:
                 aligned = self._align(responses)
                 if aligned is None:  # nothing appended: the old copy stays as it was

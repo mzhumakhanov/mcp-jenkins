@@ -13,6 +13,7 @@ import jenkins
 from mcp.server.fastmcp import FastMCP
 from mcp.shared.session import RequestResponder
 from mcp_jenkins_client.config import Settings
+from mcp_jenkins_client.patterns import Budget, budget
 from requests.adapters import HTTPAdapter
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError, ReadTimeoutError
 from urllib3.util.retry import Retry
@@ -45,6 +46,7 @@ except PackageNotFoundError:  # imported from a source tree that was never insta
 # Set per tool call, inside its worker thread, to a function that relays
 # progress to the MCP client. Unset when a tool is called directly.
 _progress_sender: contextvars.ContextVar = contextvars.ContextVar("_progress_sender", default=None)
+_cancelled: contextvars.ContextVar = contextvars.ContextVar("_cancelled", default=None)
 
 
 class CallCancelled(BaseException):
@@ -66,6 +68,16 @@ def report_progress(progress: float, total: float | None = None, message: str | 
     send = _progress_sender.get()
     if send is not None:
         send(progress, total, message)
+
+
+def check_cancelled() -> None:
+    """Raise CallCancelled once the client has cancelled the tool call running in this thread.
+
+    For work that should end soon after a cancel but has no progress to report.
+    """
+    cancelled = _cancelled.get()
+    if cancelled is not None and cancelled.is_set():
+        raise CallCancelled
 
 
 async def _cancel_without_response(self: RequestResponder) -> None:
@@ -129,22 +141,27 @@ def tool():
                         except Exception:
                             pass
 
-            def call():
-                token = _progress_sender.set(send)
-                try:
-                    return fn(**kwargs)
-                finally:
-                    _progress_sender.reset(token)
+            def call():  # in a copy of the context: nothing to reset
+                _progress_sender.set(send)
+                _cancelled.set(cancelled)
+                budget.set(Budget())
+                return fn(**kwargs)
 
+            result = error = None
             async with anyio.create_task_group() as tg:
                 tg.start_soon(relay)
                 try:
-                    return await anyio.to_thread.run_sync(call, abandon_on_cancel=True)
+                    result = await anyio.to_thread.run_sync(call, abandon_on_cancel=True)
                 except anyio.get_cancelled_exc_class():
                     cancelled.set()
                     raise
+                except Exception as exc:
+                    error = exc  # raised here, it would reach the client as an ExceptionGroup
                 finally:
                     updates_in.close()  # relay sends what is queued, then ends
+            if error is not None:
+                raise error
+            return result
 
         mcp.add_tool(run_in_thread)
         return fn

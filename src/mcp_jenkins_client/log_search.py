@@ -3,12 +3,12 @@
 
 """Pattern search over a build's log text, read through the log store."""
 
-import re
 from collections import deque
 
 from mcp_jenkins_client.log_lines import iter_lines
 from mcp_jenkins_client.log_text import log_chunks
-from mcp_jenkins_client.server import report_progress
+from mcp_jenkins_client.patterns import Pattern
+from mcp_jenkins_client.server import check_cancelled, report_progress
 
 # A result larger than the MCP client accepts is dropped whole, so lines and the
 # whole result are bounded. One 400 KB line (a base64 blob) is enough to need it.
@@ -16,6 +16,7 @@ MAX_LINE_CHARS = 2_000
 SEARCH_CHAR_BUDGET = 200_000
 # How often the search tells the client it is still scanning.
 PROGRESS_EVERY_LINES = 100_000
+CANCEL_EVERY_LINES = 200  # how often it looks whether the client still wants it
 
 _METACHARS = b".^$*+?{}[]\\()"
 
@@ -49,15 +50,15 @@ def search(
 ) -> dict:
     """Matches of ``pattern`` in lines starting at or after ``from_offset``.
 
-    Plain-word patterns (``literal_words``) match by substring search, others by
-    ``re.search`` per line; both give identical results.
+    Plain-word patterns (``literal_words``) match by substring search, others by a
+    ``Pattern`` per line; both give identical results.
     The log is always read from 0, so line numbers are absolute and context before
     ``from_offset`` is there. Stops once ``max_matches`` matches and their context are
     collected, unless ``count_all``. ``next_offset`` is where the next page starts: the
     line after the last returned match, else the end of the text, or on a running build
     the start of its unfinished last line.
     """
-    regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)  # before any request
+    regex = Pattern(pattern, ignore_case)  # before any request
     words = literal_words(pattern)
     if words is None:
         hit = regex.search
@@ -105,6 +106,8 @@ def search(
                 scanned_all = False
                 break
             lines, last = number, offset
+            if number % CANCEL_EVERY_LINES == 0:
+                check_cancelled()
             if number % PROGRESS_EVERY_LINES == 0:
                 report_progress(offset, None, f"scanned {number:,} lines, {total} matches")
             clipped = text[:MAX_LINE_CHARS]

@@ -16,6 +16,7 @@ from importlib.metadata import version as package_version
 from unittest.mock import MagicMock
 
 import anyio
+import pytest
 from mcp import ClientSession
 from mcp.shared.memory import (
     create_client_server_memory_streams,
@@ -358,3 +359,77 @@ def test_instructions_name_only_registered_tools(monkeypatch):
     registered = {t.name for t in mcp._tool_manager.list_tools()}
     assert named, "instructions name no tools in backticks"
     assert named <= registered, f"not registered: {named - registered}"
+
+
+def test_failing_tool_answers_with_its_own_error():
+    """It said "unhandled errors in a TaskGroup (1 sub-exception)", whatever had failed."""
+    @tool()
+    def failing_probe() -> str:
+        raise ValueError("no such job")
+
+    async def call():
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            return await session.call_tool("failing_probe", {})
+
+    try:
+        result = anyio.run(call)
+    finally:
+        mcp.remove_tool("failing_probe")
+    assert result.isError is True
+    assert "no such job" in result.content[0].text
+    assert "TaskGroup" not in result.content[0].text
+
+
+def test_every_call_gets_its_own_matching_budget():
+    seen = []
+
+    @tool()
+    def budget_probe() -> str:
+        from mcp_jenkins_client.patterns import budget
+        seen.append(budget.get())
+        return "ok"
+
+    async def calls():
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            await session.call_tool("budget_probe", {})
+            await session.call_tool("budget_probe", {})
+
+    try:
+        anyio.run(calls)
+    finally:
+        mcp.remove_tool("budget_probe")
+    assert None not in seen and seen[0] is not seen[1]
+
+
+def test_cancelled_search_stops_soon(fake):
+    """The progress report alone comes every 100,000 lines: too late on a log with long lines."""
+    line = b"x" * 1000 + b"\n"
+    fake.raw, fake.chunk_size = line * 20_000, 64 * 1024
+    scanned = []
+
+    class Slow:
+        def __init__(self, *_):
+            pass
+
+        def search(self, text):
+            scanned.append(text)
+            time.sleep(0.001)
+            return False
+
+    async def scenario(monkeypatch):
+        monkeypatch.setattr("mcp_jenkins_client.log_search.Pattern", Slow)
+        async with _raw_session() as (send, _):
+            await send({"id": 2, "method": "tools/call", "params": {
+                "name": "search_build_console",
+                "arguments": {"job_name": "my-job", "build_number": 1, "pattern": "y.z"}}})
+            while len(scanned) < 100:
+                await anyio.sleep(0.01)
+            await send({"method": "notifications/cancelled", "params": {"requestId": 2}})
+            await anyio.sleep(1)
+            after = len(scanned)
+            await anyio.sleep(0.5)
+            return after, len(scanned)
+
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        after, later = anyio.run(scenario, monkeypatch)
+    assert after == later < 20_000

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: MIT
 
 import json
-import re
 
+from mcp_jenkins_client.patterns import Pattern
 from mcp_jenkins_client.server import tool, get_jenkins_client
 from mcp_jenkins_client.pagination import paginated_request, build_job_url_path
 
@@ -160,7 +160,7 @@ def search_jobs(
     """Search for Jenkins jobs by regex pattern on job name. Searches all folders at all depths. Returns matching jobs with pagination. The pattern is matched against job names using Python regex (re.search). Examples: 'deploy' matches any job containing 'deploy', '^build-' matches jobs starting with 'build-', 'release.*prod' matches 'release-to-prod' etc."""
     client = get_jenkins_client()
     all_jobs = client.get_all_jobs()
-    compiled = re.compile(pattern, re.IGNORECASE)
+    compiled = Pattern(pattern, ignore_case=True)
     matches = [
         {
             "name": job.get("name", ""),
