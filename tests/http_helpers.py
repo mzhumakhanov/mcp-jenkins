@@ -76,6 +76,8 @@ class JenkinsServer:
             return self._log(http, int(number), user)
         if "/artifact/" in path:
             return self._file(http, path.split("/artifact/")[1])
+        if path.endswith("/testReport/api/json"):
+            return self._file(http, "report")
         if path == f"/job/my-job/{number}/api/json":
             running = int(number) not in self.logs
             return self._json(http, {"number": int(number), "timestamp": TIMESTAMP, "building": running,

@@ -22,6 +22,8 @@ class ServerSettings(BaseSettings):
     mcp_host: str = "127.0.0.1"
     mcp_port: int = 8000
     mcp_allowed_hosts: str = ""  # Host headers to accept, comma-separated
+    # Largest answer of Jenkins it loads, in MB; logs and artifacts have rules of their own.
+    jenkins_max_answer_mb: int = 8
 
 
 class Settings(ServerSettings):

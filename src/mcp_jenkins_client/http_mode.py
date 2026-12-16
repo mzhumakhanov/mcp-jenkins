@@ -34,7 +34,7 @@ USER_VARIABLES = ("JENKINS_USERNAME", "JENKINS_API_TOKEN")
 
 THREADS = 200  # calls at once; nearly all of them only wait for Jenkins
 SWEEP_SECONDS = 30
-STOP_SECONDS = 5  # for running calls when the server is told to stop
+STOP_SECONDS = 5  # for requests to end when told to stop; open streams, so running calls, are cut at once
 
 Client = TypeVar("Client")
 

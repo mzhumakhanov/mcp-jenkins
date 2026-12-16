@@ -157,7 +157,7 @@ X-Jenkins-Token: your-api-token
 - `JENKINS_USERNAME` and `JENKINS_API_TOKEN` must not be set: the server refuses to start, so no call can fall back to a shared account. A call without credentials gets an error; listing the tools needs none.
 - A session belongs to the user who opened it. Anybody else gets a 404 on it.
 - Build logs in the [log cache](#log-cache) are shared between users, but only after Jenkins has shown the build to the user who asks.
-- Limits that apply only here: an artifact may have at most 5 MiB.
+- Limits that apply only here: an artifact may have at most 5 MiB, any other answer of Jenkins (a test report, a job list) `JENKINS_MAX_ANSWER_MB` (default 8). Build logs have no limit: they are read in pieces.
 - `GET /health` answers `ok` while the server runs. It does not ask Jenkins.
 
 ## Available Tools (54)

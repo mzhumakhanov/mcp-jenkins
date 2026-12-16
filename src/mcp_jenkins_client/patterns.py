@@ -13,9 +13,15 @@ line makes two searches at once 20 times slower, as each then waits for the lock
 import re
 import threading
 import time
+from collections.abc import Iterator
 from contextvars import ContextVar
 
 import regex
+
+try:
+    from re import _parser
+except ImportError:  # Python 3.10
+    import sre_parse as _parser
 
 # Both limits per match are CPU time of the whole process, which is what ``regex``
 # counts: with other work running a match ends sooner, after a second or two.
@@ -23,7 +29,7 @@ QUICK_SECONDS = 0.02  # holding the lock; nearly every match ends here
 MATCH_SECONDS = 5.0  # then again without it
 CALL_SECONDS = 60.0  # all matches of one tool call
 PARALLEL = 4  # slow matches at once in this process
-MAX_SIZE = 100_000  # see _size; ten times more took 0.6 s to compile, a hundred times 2.7 GB
+MAX_SIZE = 5_000  # see _size; a million took 0.6 s to compile, ten million 2.7 GB
 
 
 class PatternTooExpensive(ValueError):
@@ -32,10 +38,9 @@ class PatternTooExpensive(ValueError):
 
 
 class Budget:
-    """The computing time one tool call may spend with its patterns.
-
-    Counted from the first search, in the one thread that runs the call. Waiting for a
-    download or for other calls is free.
+    """The computing time one tool call may use from its first search on, matching and the
+    work around it, in the one thread that runs it. Waiting for a download or for other
+    calls is free.
     """
 
     def __init__(self, seconds: float = CALL_SECONDS):
@@ -59,31 +64,45 @@ budget: ContextVar[Budget | None] = ContextVar("budget", default=None)
 
 _slots = threading.BoundedSemaphore(PARALLEL)
 
-# What matters for _size: escapes and classes (skipped whole), groups, counts.
-_TOKENS = re.compile(r"\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|[()]|\{(\d*),?(\d*)\}", re.DOTALL)
+# Everything in which a brace may not be touched (escapes, classes, counts), or a lone one.
+_BRACES = re.compile(r"\\N\{[^}]*\}|\\.|\[\^?\]?(?:\\.|[^\]\\])*\]|\{\d*,?\d*\}|(\{)", re.DOTALL)
 
 
-def _size(expression: str) -> int:
+def _without_fuzzy_braces(expression: str) -> str:
+    """``x{e}`` is plain text in ``re`` and "x with mistakes" in ``regex``."""
+    return _BRACES.sub(lambda token: "\\{" if token[1] else token[0], expression)
+
+
+def _size(parsed) -> int:
     """About how many items ``regex`` makes of it: it writes out counted repeats, nested
-    ones multiplied, where ``re`` keeps the count. For an expression ``re`` accepts."""
-    sizes, group, group_end = [len(expression)], 0, -1
-    for token in _TOKENS.finditer(expression):
-        if token[0] == "(":
-            sizes.append(1)
-        elif token[0] == ")":
-            group, group_end = sizes.pop(), token.end()
-            sizes[-1] += group
-        elif token[0][0] == "{" and (count := token[2] or token[1]):
-            sizes[-1] += int(count) * (group if token.start() == group_end else 1)
-    return max(sizes)
+    ones multiplied, where ``re`` keeps the count. ``parsed`` is the tree ``re`` made, so
+    no spelling (comments, spaces before a count) can hide a repeat."""
+    total = 0
+    for operation, argument in parsed:
+        times = 1
+        if str(operation) in ("MAX_REPEAT", "MIN_REPEAT", "POSSESSIVE_REPEAT"):
+            low, high, argument = argument
+            times = max(1, low if high is _parser.MAXREPEAT else high)
+        total += times * max(1, sum(map(_size, _subpatterns(argument))))
+    return total
+
+
+def _subpatterns(argument) -> Iterator:
+    if isinstance(argument, _parser.SubPattern):
+        yield argument
+    elif isinstance(argument, (tuple, list)):
+        for part in argument:
+            yield from _subpatterns(part)
 
 
 class Pattern:
     def __init__(self, expression: str, ignore_case: bool = False):
-        re.compile(expression)  # what ``re`` refuses stays refused, with its error
-        if _size(expression) > MAX_SIZE:
+        # What ``re`` refuses stays refused, with its error.
+        if len(expression) > MAX_SIZE or _size(_parser.parse(expression)) > MAX_SIZE:
             raise PatternTooExpensive("it is too big, or its counts multiply to too much")
-        self._compiled = regex.compile(expression, regex.IGNORECASE if ignore_case else 0)
+        # Not kept: ``regex`` would hold on to the last 500 patterns of all users.
+        self._compiled = regex.compile(_without_fuzzy_braces(expression), regex.IGNORECASE if ignore_case else 0,
+                                       cache_pattern=False)
 
     def search(self, text: str) -> bool:
         """Whether the pattern matches somewhere in ``text``."""

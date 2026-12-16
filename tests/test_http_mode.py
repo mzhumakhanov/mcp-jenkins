@@ -380,3 +380,18 @@ def test_four_artifacts_at_a_time(url, jenkins):
     for call in calls:
         call.join()
     assert jenkins.most_sending == 4
+
+
+@pytest.mark.parametrize("sends_length", [True, False])
+def test_large_answers_are_refused_before_loading(url, jenkins, sends_length):
+    """A test report of 40 MB took 575 MB: one call could end everybody's."""
+    report = json.dumps({"suites": ["x" * 1000] * 40_000}).encode()
+    jenkins.files = {"report": (report, sends_length), "small": (b'{"suites": []}', sends_length)}
+    client = Mcp(url, "alice").open()
+    _, message = client.call("get_build_test_report", {"job_name": "my-job", "build_number": 1})
+    assert message["result"]["isError"] is True
+    assert "larger than 8 MiB" in message["result"]["content"][0]["text"]
+    time.sleep(0.2)
+    assert jenkins.sent < 16 << 20
+    jenkins.files["report"] = jenkins.files["small"]
+    assert json.loads(client.text("get_build_test_report", {"job_name": "my-job", "build_number": 1})) == {"suites": []}

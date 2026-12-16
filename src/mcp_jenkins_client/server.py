@@ -197,10 +197,47 @@ class TimeoutAwareRetry(Retry):
         )
 
 
-def mount_adapter(client: jenkins.Jenkins, retries: int) -> None:
+class AnswerTooLarge(RuntimeError):  # a ValueError, python-jenkins would call bad JSON
+    def __init__(self, what: str, limit: int):
+        super().__init__(f"{what} is larger than {limit >> 20} MiB, the most this server loads")
+
+
+def read_at_most(response, limit: int, what: str) -> bytes:
+    """The body of a streamed response; a larger one is given up before it fills the memory."""
+    content = bytearray()
+    declared = int(response.headers.get("Content-Length") or 0)
+    for chunk in () if declared > limit else response.iter_content(64 * 1024):
+        content += chunk
+        if len(content) > limit:
+            break
+    if max(declared, len(content)) > limit:
+        response.close()
+        raise AnswerTooLarge(what, limit)
+    return bytes(content)
+
+
+class LimitedAdapter(HTTPAdapter):
+    """For a server of many users: whole answers of Jenkins are read with a limit. One
+    test report of 40 MB took 575 MB of memory, and running out of it ends everybody's
+    calls. Streamed answers (logs, artifacts) are left to their readers."""
+
+    def __init__(self, limit: int, **kwargs):
+        self._limit = limit
+        super().__init__(**kwargs)
+
+    def send(self, request, stream=False, **kwargs):
+        response = super().send(request, stream=True, **kwargs)
+        if not stream:
+            response._content = read_at_most(response, self._limit, "the answer of Jenkins")
+            response._content_consumed = True
+        return response
+
+
+def mount_adapter(client: jenkins.Jenkins, retries: int, max_answer: int | None = None) -> None:
     # python-jenkins mounts its own adapter on the bare "https" prefix, which
     # requests' default "https://" adapter outranks; mount on the full prefixes.
-    adapter = HTTPAdapter(
+    kind = HTTPAdapter if max_answer is None else functools.partial(LimitedAdapter, max_answer)
+    adapter = kind(
         pool_maxsize=40,
         max_retries=TimeoutAwareRetry(
             total=retries,
@@ -214,10 +251,10 @@ def mount_adapter(client: jenkins.Jenkins, retries: int) -> None:
     client._session.mount("http://", adapter)
 
 
-def _connect(settings: ServerSettings, username: str, token: str) -> jenkins.Jenkins:
+def _connect(settings: ServerSettings, username: str, token: str, max_answer: int | None = None) -> jenkins.Jenkins:
     client = jenkins.Jenkins(
         settings.jenkins_url, username=username, password=token, timeout=settings.jenkins_timeout)
-    mount_adapter(client, settings.jenkins_retries)
+    mount_adapter(client, settings.jenkins_retries, max_answer)
     return client
 
 
@@ -228,7 +265,8 @@ _clients: ClientStore[jenkins.Jenkins] | None = None  # the users of an HTTP ser
 def serve_many_users(settings: ServerSettings) -> None:
     """From now on ``get_jenkins_client`` gives each call its own caller's client."""
     global _clients
-    _clients = ClientStore(lambda caller: _connect(settings, caller.username, caller.token))
+    limit = settings.jenkins_max_answer_mb << 20
+    _clients = ClientStore(lambda caller: _connect(settings, caller.username, caller.token, limit))
 
 
 def serves_many_users() -> bool:

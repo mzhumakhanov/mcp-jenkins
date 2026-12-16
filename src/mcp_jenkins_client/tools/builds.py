@@ -14,7 +14,13 @@ from mcp_jenkins_client import log_search
 from mcp_jenkins_client.build_ref import resolve_build_number, with_build_number
 from mcp_jenkins_client.log_lines import utf8_boundary
 from mcp_jenkins_client.log_text import log_chunks
-from mcp_jenkins_client.server import tool, get_jenkins_client, report_progress, serves_many_users
+from mcp_jenkins_client.server import (
+    get_jenkins_client,
+    read_at_most,
+    report_progress,
+    serves_many_users,
+    tool,
+)
 from mcp_jenkins_client.pagination import build_url, job_url
 
 # A single tool result larger than this reliably blows the MCP client's token
@@ -544,18 +550,6 @@ ARTIFACT_MAX_BYTES = 5 * 1024 * 1024
 _artifact_slots = threading.BoundedSemaphore(4)
 
 
-def _read_artifact(response) -> bytes:
-    content = bytearray()
-    declared = int(response.headers.get("Content-Length") or 0)
-    for chunk in () if declared > ARTIFACT_MAX_BYTES else response.iter_content(64 * 1024):
-        content += chunk
-        if len(content) > ARTIFACT_MAX_BYTES:
-            break
-    if max(declared, len(content)) > ARTIFACT_MAX_BYTES:
-        raise ValueError(f"the artifact is larger than {ARTIFACT_MAX_BYTES >> 20} MiB, the most this server returns")
-    return bytes(content)
-
-
 @tool()
 def get_build_artifact(job_name: str, build_number: int | str, artifact_path: str) -> str:
     """Download a build artifact by its relative path. Returns text content directly, or base64-encoded content for binary files."""
@@ -564,7 +558,7 @@ def get_build_artifact(job_name: str, build_number: int | str, artifact_path: st
     request = req_lib.Request("GET", build_url(job_name, build_number, f"artifact/{artifact_path}"))
     if serves_many_users():
         with _artifact_slots, closing(client.jenkins_request(request, stream=True)) as response:
-            content = _read_artifact(response)
+            content = read_at_most(response, ARTIFACT_MAX_BYTES, "the artifact")
     else:
         content = client.jenkins_request(request).content
     try:
